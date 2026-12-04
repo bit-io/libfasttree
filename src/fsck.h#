@@ -4,6 +4,7 @@ mod sys
 mod store
 mod manifest
 mod repo
+mod par
 use "std -> fs" from "fs"
 
 ;; Weryfikacja integralności (fsck) na trzech poziomach:
@@ -37,29 +38,86 @@ pub fn count_tmp(s: store::Store) -> int is
     return text::parse_int(r.out, 0)
 end
 
-pub fn check_store(s: store::Store, repair: bool) -> StoreFsck is
-    let all: [string] = store::list_all(s)
-    let n: int = all.len()
+pub struct SliceFsck is
+    pub bytes:   int
+    pub corrupt: [string]
+end
+
+;; Sprawdza obiekty all[from..to): hash treści (po ewentualnym rozpakowaniu) musi
+;; równać się nazwie. Czysto-odczytowe — usuwanie robi wywołujący w jednym wątku.
+fn check_slice(s: store::Store, all: [string], from: int, to: int, wid: int) -> SliceFsck is
     let mut corrupt: [string] = []
     let mut nbytes: int = 0
-    let mut repaired: int = 0
-    let mut i: int = 0
-    while i < n is
+    let mut i: int = from
+    while i < to is
         let h: string = all[i]
         i += 1
-        let g: store::GetResult = store::get(s, h)
+        let g: store::GetResult = store::get_tagged(s, h, wid)
         if !g.ok || !g.found is
             corrupt.push(h)
         else is
             let actual: string = hashing::hash_bytes(g.data)
             let sz: int = g.data.len()
             nbytes += sz
-            if actual != h is
-                corrupt.push(h)
-                if repair is
-                    if store::delete_object(s, h) is repaired += 1 end
-                end
-            end
+            if actual != h is corrupt.push(h) end
+        end
+    end
+    return SliceFsck { bytes: nbytes, corrupt: corrupt }
+end
+
+;; "<bajty>|<hash>,<hash>..." (do przekazania z wątku roboczego kanałem).
+fn encode_slice(r: SliceFsck) -> string is
+    return text::istr(r.bytes) + "|" + text::join(r.corrupt, ",")
+end
+
+fn decode_slice(res: string) -> SliceFsck is
+    let bar: int = text::find(res, "|")
+    if bar < 0 is return SliceFsck { bytes: 0, corrupt: ["<brak wyniku wątku roboczego>"] } end
+    let n: int = res.len()
+    let rest: string = res[bar + 1..n]
+    let mut c: [string] = []
+    if rest != "" is c = text::split(rest, ",") end
+    return SliceFsck { bytes: text::parse_int(res[0..bar], 0), corrupt: c }
+end
+
+pub fn check_store(s: store::Store, repair: bool) -> StoreFsck is
+    let all: [string] = store::list_all(s)
+    let n: int = all.len()
+    let workers: int = par::jobs()
+    let mut corrupt: [string] = []
+    let mut nbytes: int = 0
+    let mut repaired: int = 0
+    if workers <= 1 || n < 64 is
+        let r: SliceFsck = check_slice(s, all, 0, n, 0)
+        corrupt = r.corrupt
+        nbytes = r.bytes
+    else is
+        ;; Równolegle: obiekty dzielone na paczki po ~256; wątki tylko czytają.
+        let per: int = 256
+        let mut jobs: [string] = []
+        let mut st: int = 0
+        while st < n is
+            jobs.push(text::istr(st))
+            st += per
+        end
+        let res: [string] = par::map(jobs, workers, |job: string, wid: int| -> string is
+            let from: int = text::parse_int(job, 0)
+            let mut to: int = from + 256
+            if to > n is to = n end
+            return encode_slice(check_slice(s, all, from, to, wid))
+        end)
+        let nr: int = res.len()
+        let mut q: int = 0
+        while q < nr is
+            let sr: SliceFsck = decode_slice(res[q])
+            q += 1
+            nbytes += sr.bytes
+            for ch in sr.corrupt is corrupt.push(ch) end
+        end
+    end
+    if repair is
+        for h in corrupt is
+            if store::delete_object(s, h) is repaired += 1 end
         end
     end
     let tmp: int = count_tmp(s)
@@ -119,7 +177,7 @@ pub fn check_manifest(m: manifest::Manifest, s: store::Store) -> ManifestFsck is
                 missing.push(h)
                 complete = false
             else is
-                total += store::object_size(s, h)
+                total += store::object_logical_size(s, h)
             end
         end
         if complete && (mode == "regular" || mode == "executable") is

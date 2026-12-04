@@ -4,6 +4,7 @@ mod store
 mod manifest
 mod repo
 mod gc
+mod sindex
 use "std -> fs" from "fs"
 use "std -> collections" from "col"
 
@@ -118,16 +119,18 @@ pub fn repo_stats(root: string) -> RepoStats is
             end
         end
     end
-    let all: [string] = store::list_all(o.store)
+    ;; 0.9: obiekty + rozmiary z indeksu (INDEX) albo z jednego skanu `find`.
+    let all: [store::ObjInfo] = sindex::load_or_scan(o.store, true)
     let na: int = all.len()
     let mut sbytes: int = 0
     let mut rbytes: int = 0
     let mut robjs: int = 0
     let mut a: int = 0
     while a < na is
-        let h2: string = all[a]
+        let oi: store::ObjInfo = all[a]
         a += 1
-        let sz: int = store::object_size(o.store, h2)
+        let h2: string = oi.hash
+        let sz: int = oi.size
         sbytes += sz
         if col::hashmap_contains(refset, h2) is
             robjs += 1

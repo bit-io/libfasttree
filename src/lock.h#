@@ -1,0 +1,77 @@
+using "2027"
+use "std -> posix" from "posix"
+use "std -> conc" from "conc"
+use "std -> time" from "t"
+use "std -> env" from "env"
+mod text
+
+;; ── lock — blokada repozytorium (0.9) ───────────────────────────────────────
+;;
+;; Problem: `gc` (mark-and-sweep) uznaje za sieroty chunki zapisane przez trwający
+;; `pull`/`snapshot`/`derive`, bo ich manifest jeszcze nie istnieje.
+;;
+;; Rozwiązanie: advisory lock `flock(2)` na <root>/.fasttree.lock
+;;   * operacje ZAPISUJĄCE chunki (pull, snapshot, derive, overlay commit) biorą
+;;     blokadę WSPÓŁDZIELONĄ — mogą działać równolegle;
+;;   * `gc` bierze blokadę WYŁĄCZNĄ — czeka na zakończenie zapisów i nie dopuszcza
+;;     nowych w trakcie sweepa.
+;; `flock` jest zwalniany przez jądro razem z procesem (brak "zawieszonych" blokad
+;; po crashu, w przeciwieństwie do lock_file z pidem).
+;; Uwaga: blokady z DWÓCH deskryptorów tego samego procesu też się wykluczają —
+;; nie wołaj acquire(exclusive) w procesie, który trzyma już blokadę współdzieloną.
+
+pub struct Lock is
+    pub ok:    bool
+    pub fd:    int
+    pub error: string
+end
+
+pub fn lock_file_path(root: string) -> string is
+    return text::path_join(root, ".fasttree.lock")
+end
+
+;; Ile ms czekać na blokadę (FASTTREE_LOCK_WAIT_MS, domyślnie `dflt`).
+pub fn wait_ms(dflt: int) -> int is
+    let v: string = env::get("FASTTREE_LOCK_WAIT_MS")
+    if v == "" is return dflt end
+    return text::parse_int(v, dflt)
+end
+
+;; Bierze blokadę; czeka maksymalnie `wait` ms (0 = próba bez czekania).
+pub fn acquire(root: string, exclusive: bool, wait: int) -> Lock is
+    let path: string = lock_file_path(root)
+    let (fd, oe) = posix::open(path, posix::O_RDWR | posix::O_CREAT | posix::O_CLOEXEC, 420)
+    if oe != "" is
+        return Lock { ok: false, fd: -1, error: "nie można otworzyć blokady " + path + ": " + oe }
+    end
+    let mut op: int = posix::LOCK_SH
+    if exclusive is op = posix::LOCK_EX end
+    let nb: int = op | posix::LOCK_NB
+    let started: int = t::now_ms()
+    let g = conc::group()
+    let mut waiting: bool = true
+    while waiting is
+        let fe: err = posix::flock(fd, nb)
+        if fe == "" is
+            return Lock { ok: true, fd: fd, error: "" }
+        end
+        let now: int = t::now_ms()
+        if now - started >= wait is
+            waiting = false
+        else is
+            conc::sleep(g, 100)
+        end
+    end
+    let ce: err = posix::close(fd)
+    let mut who: string = "zapis (pull/snapshot/derive)"
+    if !exclusive is who = "gc" end
+    return Lock { ok: false, fd: -1,
+        error: "repozytorium jest zajęte (trwa " + who + "); spróbuj ponownie albo zwiększ FASTTREE_LOCK_WAIT_MS" }
+end
+
+pub fn release(l: Lock) is
+    let fd: int = l.fd
+    if fd < 0 is return end
+    let ue: err = posix::flock(fd, posix::LOCK_UN)
+    let ce: err = posix::close(fd)
+end

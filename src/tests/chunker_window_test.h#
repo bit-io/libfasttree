@@ -1,0 +1,107 @@
+use "std -> test" from "test"
+mod check
+mod text
+mod chunker
+
+;; 0.9: skanowanie okienkowe musi dawać TE SAME granice chunków co chunk_ranges
+;; (inaczej format na dysku i dedup rozjechałyby się między plikami małymi i dużymi).
+
+fn noise(n: int, seed0: int) -> [int] is
+    let mut a: [int] = []
+    let mut s: int = seed0
+    let mut i: int = 0
+    while i < n is
+        s = (s * 1103515245 + 12345) % 2147483648
+        a.push((s / 65536) % 256)
+        i += 1
+    end
+    return a
+end
+
+fn same_ranges(a: [chunker::Range], b: [chunker::Range]) -> bool is
+    let na: int = a.len()
+    let nb: int = b.len()
+    if na != nb is return false end
+    let mut i: int = 0
+    while i < na is
+        let x: chunker::Range = a[i]
+        let y: chunker::Range = b[i]
+        if x.offset != y.offset || x.size != y.size is return false end
+        i += 1
+    end
+    return true
+end
+
+;; Okno po oknie, z przenoszeniem (open_start, h_open) — dokładnie tak, jak robi
+;; manifest::chunk_file_store.
+fn windowed(data: [int], cfg: chunker::ChunkerConfig, win: int) -> [chunker::Range] is
+    let n: int = data.len()
+    let mut out: [chunker::Range] = []
+    let mut abs0: int = 0
+    let mut h0: u64 = 0
+    let mut more: bool = true
+    while more is
+        let mut stop: int = abs0 + win
+        if stop > n is stop = n end
+        let part: [int] = data[abs0..stop]
+        let is_last: bool = stop >= n
+        let sc: chunker::ScanResult = chunker::scan(part, cfg, h0, is_last)
+        let rg: [chunker::Range] = sc.ranges
+        let rn: int = rg.len()
+        let mut k: int = 0
+        while k < rn is
+            let r: chunker::Range = rg[k]
+            out.push(chunker::Range { offset: abs0 + r.offset, size: r.size })
+            k += 1
+        end
+        if is_last is
+            more = false
+        else is
+            let os: int = sc.open_start
+            test::assert_true(os > 0)
+            abs0 += os
+            let hn: u64 = sc.h_open
+            h0 = hn
+        end
+    end
+    return out
+end
+
+#[test]
+fn window_scan_matches_monolithic_small_params() is
+    let cfg: chunker::ChunkerConfig = chunker::ChunkerConfig { min_size: 64, avg_size: 256, max_size: 1024 }
+    let d: [int] = noise(60000, 11)
+    let mono: [chunker::Range] = chunker::chunk_ranges(d, cfg)
+    test::assert_true(same_ranges(mono, windowed(d, cfg, 2048)))
+    test::assert_true(same_ranges(mono, windowed(d, cfg, 5000)))
+    test::assert_true(same_ranges(mono, windowed(d, cfg, 30000)))
+end
+
+#[test]
+fn window_scan_matches_monolithic_forced_cuts() is
+    ;; same zera: hash nigdy nie trafia w maskę, więc wszystkie cięcia są WYMUSZONE
+    ;; (max_size) — to przypadek, w którym h nie jest zerowany między chunkami.
+    let cfg: chunker::ChunkerConfig = chunker::ChunkerConfig { min_size: 16, avg_size: 64, max_size: 128 }
+    let mut d: [int] = []
+    let mut i: int = 0
+    while i < 5000 is
+        d.push(0)
+        i += 1
+    end
+    let mono: [chunker::Range] = chunker::chunk_ranges(d, cfg)
+    test::assert_true(same_ranges(mono, windowed(d, cfg, 256)))
+    test::assert_true(same_ranges(mono, windowed(d, cfg, 1000)))
+end
+
+#[test]
+fn window_scan_matches_monolithic_default_params() is
+    let cfg: chunker::ChunkerConfig = chunker::default_config()
+    let d: [int] = noise(500000, 3)
+    let mono: [chunker::Range] = chunker::chunk_ranges(d, cfg)
+    let w: int = chunker::min_window(cfg)
+    test::assert_true(same_ranges(mono, windowed(d, cfg, w)))
+    test::assert_true(same_ranges(mono, windowed(d, cfg, 200000)))
+end
+
+fn main() is
+end

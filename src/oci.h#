@@ -2,6 +2,8 @@ mod text
 mod hashing
 mod sys
 mod json
+mod par
+use "std -> crypto" from "crypto"
 use "std -> fs" from "fs"
 
 ;; Klient rejestru OCI (Docker Registry HTTP API v2).
@@ -49,9 +51,16 @@ pub fn parse_image_ref(s: string) -> RefResult is
     let registry: string = s[0..slash]
     let mut rest: string = s[slash + 1..n]
     let mut reference: string = "latest"
+    let at: int = text::find(rest, "@")
     let colon: int = text::rfind(rest, ":")
     let rslash: int = text::rfind(rest, "/")
-    if colon > rslash is
+    if at > 0 is
+        ;; 0.9: "repo@sha256:<hex>" -> repository=repo, reference=sha256:<hex>
+        ;; (wcześniej `@sha256` zostawało w nazwie repozytorium, a reference = sam hex).
+        let rn0: int = rest.len()
+        reference = rest[at + 1..rn0]
+        rest = rest[0..at]
+    else if colon > rslash is
         let rn: int = rest.len()
         reference = rest[colon + 1..rn]
         rest = rest[0..colon]
@@ -148,12 +157,73 @@ fn last_www_authenticate(hdr_file: string) -> string is
     return found
 end
 
+;; ── Weryfikacja digestów (0.9) ───────────────────────────────────────────────
+;; FastTree opiera się na content-addressingu, więc to, co przyszło z sieci,
+;; MUSI zgadzać się z digestem z manifestu. Obsługiwane: sha256 i sha512.
+
+pub fn is_digest(s: string) -> bool is
+    return text::starts_with(s, "sha256:") || text::starts_with(s, "sha512:")
+end
+
+;; Hex z digestu "algo:hex" ("" gdy zły format).
+pub fn digest_hex(d: string) -> string is
+    let i: int = text::find(d, ":")
+    if i <= 0 is return "" end
+    let n: int = d.len()
+    return d[i + 1..n]
+end
+
+;; Skrót pliku (hex) algorytmem `algo` ("sha256" | "sha512"); "" gdy się nie da.
+;; Najpierw coreutils (strumieniowo, bez pamięci), awaryjnie `shasum`, a dla
+;; sha256 ostatecznie runtime H# (wczytuje cały plik do pamięci).
+pub fn file_digest(path: string, algo: string) -> string is
+    let mut tool: string = "sha256sum"
+    if algo == "sha512" is tool = "sha512sum" end
+    if sys::have_tool(tool) is
+        let r: sys::Exec = sys::exec(tool + " -- " + sys::sq(path))
+        if r.code == 0 is
+            let parts: [string] = text::split(text::trim(r.out), " ")
+            return parts[0]
+        end
+    end
+    if sys::have_tool("shasum") is
+        let bits: string = if algo == "sha512" then "512" else "256"
+        let r2: sys::Exec = sys::exec("shasum -a " + bits + " -- " + sys::sq(path))
+        if r2.code == 0 is
+            let parts2: [string] = text::split(text::trim(r2.out), " ")
+            return parts2[0]
+        end
+    end
+    if algo == "sha256" is
+        let b: bytes = fs::read_bytes(path)
+        return crypto::sha256_bytes(b)
+    end
+    return ""
+end
+
+;; "" = zgodne; w przeciwnym razie opis problemu.
+pub fn verify_digest(path: string, digest: string) -> string is
+    let mut algo: string = ""
+    if text::starts_with(digest, "sha256:") is algo = "sha256" end
+    if text::starts_with(digest, "sha512:") is algo = "sha512" end
+    if algo == "" is return "nieobsługiwany algorytm digestu: '" + digest + "' (obsługiwane: sha256, sha512)" end
+    let want: string = digest_hex(digest)
+    let got: string = file_digest(path, algo)
+    if got == "" is return "nie można policzyć " + algo + " pliku '" + path + "'" end
+    if got != want is
+        return "digest NIE ZGADZA SIĘ: oczekiwano " + digest + ", pobrano " + algo + ":" + got
+    end
+    return ""
+end
+
 ;; Jedno żądanie GET przez curl; body -> `body_path`. `accept` puste = bez
 ;; nagłówka Accept. `token` puste = bez Authorization.
-fn curl_get(url: string, body_path: string, token: string, accept: string, max_time: int) -> Http is
+fn curl_get(url: string, body_path: string, token: string, accept: string, max_time: int, resume: bool) -> Http is
     let hdr: string = body_path + ".hdr"
     let wfmt: string = "%" + text::lbrace() + "http_code" + text::rbrace()
     let mut cmd: string = "curl -sS -L --max-time " + text::istr(max_time) + " -o " + sys::sq(body_path) + " -D " + sys::sq(hdr) + " -w " + sys::sq(wfmt)
+    ;; 0.9: wznowienie przerwanego pobierania (`.part` już istnieje i ma bajty).
+    if resume && fs::exists(body_path) && fs::size(body_path) > 0 is cmd = cmd + " -C -" end
     if accept != "" is cmd = cmd + " -H " + sys::sq("Accept: " + accept) end
     if token != "" is cmd = cmd + " -H " + sys::sq("Authorization: Bearer " + token) end
     cmd = cmd + " " + sys::sq(url)
@@ -184,7 +254,7 @@ fn fetch_bearer_token(realm: string, service: string, scope: string, tmp: string
     let pn: int = params.len()
     if pn > 0 is url = url + "?" + text::join(params, "&") end
     let body: string = tmp + ".token"
-    let h: Http = curl_get(url, body, "", "", 15)
+    let h: Http = curl_get(url, body, "", "", 15, false)
     if !h.ok || h.code >= 400 || h.code == 0 is
         sys::rm_f(body)
         return TokenResult { ok: false, token: "", error: "pobranie tokenu z '" + realm + "' nie powiodło się: " + h.error + " (HTTP " + text::istr(h.code) + ")" }
@@ -210,7 +280,12 @@ end
 ;; JAWNIE tam i z powrotem (wynik w `Http.token`), dzięki czemu kolejne bloby
 ;; jednego pulla nie powtarzają handshake'u.
 pub fn request_get(url: string, body_path: string, token: string, max_time: int) -> Http is
-    let first: Http = curl_get(url, body_path, token, manifest_accept(), max_time)
+    return request_get_opts(url, body_path, token, max_time, false)
+end
+
+;; Jak `request_get`; `resume` = dopisz do istniejącego `body_path` (curl -C -).
+pub fn request_get_opts(url: string, body_path: string, token: string, max_time: int, resume: bool) -> Http is
+    let first: Http = curl_get(url, body_path, token, manifest_accept(), max_time, resume)
     if !first.ok || first.code != 401 is return first end
     let realm: string = auth_param(first.www_auth, "realm")
     if realm == "" is return first end
@@ -220,7 +295,9 @@ pub fn request_get(url: string, body_path: string, token: string, max_time: int)
     if !tr.ok is
         return Http { ok: false, error: tr.error, code: 401, www_auth: first.www_auth, token: token }
     end
-    return curl_get(url, body_path, tr.token, "", max_time)
+    ;; Treść odpowiedzi 401 mogła trafić do pliku — przy ponowieniu zaczynamy od zera.
+    if fs::exists(body_path) is sys::rm_f(body_path) end
+    return curl_get(url, body_path, tr.token, "", max_time, false)
 end
 
 ;; Pobiera token po pierwszym udanym handshake'u: zwraca go ponownie, by
@@ -240,7 +317,15 @@ pub fn fetch_manifest(r: ImageRef, token: string, tmp_dir: string) -> ManifestRe
     let h: Http = request_get(url, body, token, 30)
     if !h.ok is return ManifestResult { ok: false, error: h.error, manifest: json::jnull(), token: token } end
     let txt: string = if fs::exists(body) then fs::read(body) else ""
+    ;; 0.9: referencja po digeście ("repo@sha256:...") — treść manifestu MUSI mieć ten digest.
+    let mut dig_err: string = ""
+    if h.code < 400 && h.code != 0 && is_digest(r.reference) is
+        dig_err = verify_digest(body, r.reference)
+    end
     sys::rm_f(body)
+    if dig_err != "" is
+        return ManifestResult { ok: false, error: "manifest '" + r.reference + "': " + dig_err, manifest: json::jnull(), token: h.token }
+    end
     if h.code >= 400 || h.code == 0 is
         let tn: int = txt.len()
         let mut cut: int = 200
@@ -288,16 +373,71 @@ pub struct ResolveResult is
     pub layers: [ResolvedLayer]
 end
 
+;; ── Pobieranie blobów ────────────────────────────────────────────────────────
+
+pub struct BlobResult is
+    pub ok:    bool
+    pub error: string
+    pub token: string
+end
+
+;; Pobiera jeden blob do `dest` przez `dest.part`:
+;;   * wznawia przerwane pobieranie (curl -C -), jeśli `.part` już istnieje;
+;;   * po pobraniu liczy digest i porównuje z `layer.digest` — niezgodny plik jest
+;;     usuwany (nigdy nie trafia do layers-cache pod nazwą digestu);
+;;   * jeśli wznowiony plik nie przechodzi weryfikacji, jedna próba od zera.
+;; Przerwane pobieranie ZOSTAWIA `.part` — kolejny `pull` je dokończy.
+pub fn download_blob(url: string, dest: string, digest: string, token: string) -> BlobResult is
+    let part: string = dest + ".part"
+    let mut tok: string = token
+    let mut attempt: int = 0
+    while attempt < 2 is
+        let resumed: bool = fs::exists(part) && fs::size(part) > 0
+        let h: Http = request_get_opts(url, part, tok, 3600, true)
+        if !h.ok is
+            return BlobResult { ok: false, token: tok, error: h.error + " (częściowo pobrane dane zostają w " + part + " — ponów pull, by wznowić)" }
+        end
+        tok = h.token
+        if h.code >= 400 || h.code == 0 is
+            sys::rm_f(part)
+            return BlobResult { ok: false, token: tok, error: "GET " + url + " (blob " + digest + ") zwróciło " + text::istr(h.code) }
+        end
+        let ve: string = verify_digest(part, digest)
+        if ve == "" is
+            fs::rename(part, dest)
+            return BlobResult { ok: true, error: "", token: tok }
+        end
+        sys::rm_f(part)
+        if !resumed is
+            return BlobResult { ok: false, token: tok, error: "blob " + digest + ": " + ve }
+        end
+        attempt += 1
+    end
+    return BlobResult { ok: false, token: tok, error: "blob " + digest + ": weryfikacja nie powiodła się nawet po pobraniu od zera" }
+end
+
+;; Zadanie pobierania dla `par::map`: "digest\turl\tdest\ttoken" -> "ok" | "err:..."
+fn blob_job(job: string, wid: int) -> string is
+    let f: [string] = text::split(job, "\t")
+    let fnum: int = f.len()
+    if fnum != 4 is return "err:niepoprawne zadanie pobierania" end
+    let r: BlobResult = download_blob(f[1], f[2], f[0], f[3])
+    if r.ok is return "ok" end
+    return "err:" + r.error
+end
+
 ;; Wszystkie warstwy obrazu w kolejności z manifestu (dół -> góra). Warstwy
-;; już obecne w `cache_dir` nie są pobierane ponownie.
+;; już obecne w `cache_dir` nie są pobierane ponownie. Brakujące są pobierane
+;; równolegle (FASTTREE_JOBS, domyślnie 1), każda z weryfikacją digestu.
 pub fn resolve_image_layers(r: ImageRef, cache_dir: string) -> ResolveResult is
     fs::mkdir(cache_dir)
     let mr: ManifestResult = fetch_manifest(r, "", cache_dir)
     if !mr.ok is return ResolveResult { ok: false, error: mr.error, layers: [] } end
     let lr: LayersResult = layers_from_manifest(mr.manifest)
     if !lr.ok is return ResolveResult { ok: false, error: lr.error, layers: [] } end
-    let mut token: string = mr.token
+    let token: string = mr.token
     let mut out: [ResolvedLayer] = []
+    let mut jobs: [string] = []
     let n: int = lr.layers.len()
     let mut i: int = 0
     while i < n is
@@ -307,18 +447,27 @@ pub fn resolve_image_layers(r: ImageRef, cache_dir: string) -> ResolveResult is
         let cached: bool = fs::exists(dest)
         if !cached is
             let url: string = registry_scheme(r.registry) + "://" + r.registry + "/v2/" + r.repository + "/blobs/" + layer.digest
-            let part: string = dest + ".part"
-            let h: Http = request_get(url, part, token, 3600)
-            if !h.ok is return ResolveResult { ok: false, error: h.error, layers: [] } end
-            token = h.token
-            if h.code >= 400 || h.code == 0 is
-                sys::rm_f(part)
-                return ResolveResult { ok: false, layers: [],
-                    error: "GET " + url + " (blob " + layer.digest + ") zwróciło " + text::istr(h.code) }
-            end
-            fs::rename(part, dest)
+            jobs.push(layer.digest + "\t" + url + "\t" + dest + "\t" + token)
         end
         out.push(ResolvedLayer { layer: layer, path: dest, was_cached: cached })
+    end
+    let nj: int = jobs.len()
+    if nj > 0 is
+        let res: [string] = par::map(jobs, par::jobs(), |job: string, wid: int| -> string is
+            return blob_job(job, wid)
+        end)
+        let mut k: int = 0
+        while k < nj is
+            let rr: string = res[k]
+            k += 1
+            if rr == "" is return ResolveResult { ok: false, layers: [], error: "pobieranie warstwy nie zwróciło wyniku (wątek roboczy zakończył się błędem)" } end
+            if rr != "ok" is
+                let rl: int = rr.len()
+                let mut msg: string = rr
+                if text::starts_with(rr, "err:") is msg = rr[4..rl] end
+                return ResolveResult { ok: false, layers: [], error: msg }
+            end
+        end
     end
     return ResolveResult { ok: true, error: "", layers: out }
 end

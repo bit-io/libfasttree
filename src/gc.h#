@@ -3,6 +3,7 @@ mod store
 mod manifest
 mod json
 mod sys
+mod lock
 use "std -> fs" from "fs"
 use "std -> collections" from "col"
 
@@ -15,10 +16,12 @@ pub struct GcResult is
     pub live_objects:    int
     pub deleted_objects: int
     pub freed_bytes:     int
+    pub young_objects:   int      ;; osierocone, ale młodsze niż `grace` — zostawione (0.9)
+    pub warning:         string   ;; np. różne parametry FastCDC w żywych manifestach (0.9)
 end
 
 fn gc_fail(msg: string) -> GcResult is
-    return GcResult { ok: false, error: msg, scanned_objects: 0, live_objects: 0, deleted_objects: 0, freed_bytes: 0 }
+    return GcResult { ok: false, error: msg, scanned_objects: 0, live_objects: 0, deleted_objects: 0, freed_bytes: 0, young_objects: 0, warning: "" }
 end
 
 pub struct TagsResult is
@@ -62,6 +65,7 @@ pub struct LiveResult is
     pub error:  string
     pub hashes: [string]
     pub set:    any
+    pub warning: string
 end
 
 ;; Brak manifestu dla żywego tagu jest CELOWO błędem krytycznym — inaczej GC
@@ -70,7 +74,10 @@ pub fn live_chunk_hashes(root: string) -> LiveResult is
     let tr: TagsResult = live_tags(root)
     let mut set = col::hashmap_new()
     let mut hashes: [string] = []
-    if !tr.ok is return LiveResult { ok: false, error: tr.error, hashes: [], set: set } end
+    let mut warning: string = ""
+    let mut first: manifest::Manifest = manifest::empty_manifest()
+    let mut have_first: bool = false
+    if !tr.ok is return LiveResult { ok: false, error: tr.error, hashes: [], set: set, warning: "" } end
     let nt: int = tr.tags.len()
     let mut i: int = 0
     while i < nt is
@@ -78,11 +85,18 @@ pub fn live_chunk_hashes(root: string) -> LiveResult is
         i += 1
         let mpath: string = text::path_join(text::path_join(root, "manifests"), tag + ".json")
         if !fs::exists(mpath) is
-            return LiveResult { ok: false, hashes: [], set: set,
+            return LiveResult { ok: false, hashes: [], set: set, warning: "",
                 error: "GC: brak manifestu dla żywego tagu '" + tag + "' (" + mpath + "). Przerywam GC — nie mogę bezpiecznie policzyć live-setu." }
         end
         let pr: manifest::ParseResult = manifest::load(mpath)
-        if !pr.ok is return LiveResult { ok: false, error: pr.error, hashes: [], set: set } end
+        if !pr.ok is return LiveResult { ok: false, error: pr.error, hashes: [], set: set, warning: "" } end
+        if !have_first is
+            first = pr.manifest
+            have_first = true
+        else is
+            let mm: string = manifest::chunker_mismatch(first, pr.manifest)
+            if mm != "" && warning == "" is warning = "tag '" + tag + "': " + mm end
+        end
         for e in pr.manifest.entries is
             for c in e.chunks is
                 if !col::hashmap_contains(set, c) is
@@ -92,30 +106,70 @@ pub fn live_chunk_hashes(root: string) -> LiveResult is
             end
         end
     end
-    return LiveResult { ok: true, error: "", hashes: hashes, set: set }
+    return LiveResult { ok: true, error: "", hashes: hashes, set: set, warning: warning }
 end
 
+;; Zachowane API: bez okresu karencji (jak w 0.8), ale Z blokadą repozytorium.
 pub fn run_gc(root: string, dry_run: bool) -> GcResult is
+    return run_gc_opts(root, dry_run, 0)
+end
+
+;; `grace_secs` > 0: nie usuwaj osieroconych obiektów młodszych niż tyle sekund
+;; (mtime). Chroni zapisy robione przez procesy, które NIE biorą blokady
+;; repozytorium (stare wersje, bezpośrednie ft_store_put_* przez C ABI).
+;; Blokada WYŁĄCZNA (lock.h#): czeka, aż skończą się pull/snapshot/derive, i nie
+;; wpuszcza nowych na czas sweepa — bez niej chunki świeżego `pull` (jeszcze bez
+;; manifestu) wyglądają jak sieroty i GC by je skasował.
+pub fn run_gc_opts(root: string, dry_run: bool, grace_secs: int) -> GcResult is
+    fs::mkdir(root)
+    let lk: lock::Lock = lock::acquire(root, true, lock::wait_ms(5000))
+    if !lk.ok is return gc_fail(lk.error) end
+    let r: GcResult = gc_locked(root, dry_run, grace_secs)
+    lock::release(lk)
+    return r
+end
+
+fn gc_locked(root: string, dry_run: bool, grace_secs: int) -> GcResult is
     let o: store::OpenResult = store::open(text::path_join(root, "store"))
     if !o.ok is return gc_fail(o.error) end
     let lv: LiveResult = live_chunk_hashes(root)
     if !lv.ok is return gc_fail(lv.error) end
-    let all: [string] = store::list_all(o.store)
+    ;; Jedno skanowanie `find` daje hash + rozmiar fizyczny (bez has/exists/size na obiekt).
+    let all: [store::ObjInfo] = store::scan_objects(o.store)
     let n: int = all.len()
     let live_n: int = lv.hashes.len()
+    let now: int = sys::now_unix()
     let mut deleted: int = 0
     let mut freed: int = 0
+    let mut young: int = 0
     let mut i: int = 0
     while i < n is
-        let h: string = all[i]
+        let oi: store::ObjInfo = all[i]
         i += 1
+        let h: string = oi.hash
         if !col::hashmap_contains(lv.set, h) is
-            freed += store::object_size(o.store, h)
-            if !dry_run is
-                let d: bool = store::delete_object(o.store, h)
+            let mut skip: bool = false
+            if grace_secs > 0 is
+                let mt: int = fs::modified_time(object_file(o.store, oi))
+                if now - mt < grace_secs is skip = true end
             end
-            deleted += 1
+            if skip is
+                young += 1
+            else is
+                freed += oi.size
+                if !dry_run is
+                    let d: bool = store::delete_object(o.store, h)
+                end
+                deleted += 1
+            end
         end
     end
-    return GcResult { ok: true, error: "", scanned_objects: n, live_objects: live_n, deleted_objects: deleted, freed_bytes: freed }
+    return GcResult { ok: true, error: "", scanned_objects: n, live_objects: live_n, deleted_objects: deleted,
+        freed_bytes: freed, young_objects: young, warning: lv.warning }
+end
+
+fn object_file(s: store::Store, oi: store::ObjInfo) -> string is
+    let h: string = oi.hash
+    if oi.compressed is return store::zst_path(s, h) end
+    return store::object_path(s, h)
 end

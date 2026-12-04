@@ -4,6 +4,7 @@ mod store
 mod manifest
 mod composefs
 mod repo
+mod lock
 use "std -> fs" from "fs"
 use "std -> collections" from "col"
 
@@ -115,6 +116,16 @@ end
 ;; Tworzy nowy tag `new_tag` = `base_tag` + zawartość `changes_dir`.
 ;; `root` to katalog repo FastTree (manifests/, store/).
 pub fn derive(root: string, base_tag: string, changes_dir: string, new_tag: string) -> DeriveResult is
+    fs::mkdir(root)
+    ;; 0.9: blokada WSPÓŁDZIELONA (patrz lock.h#) na czas zapisu chunków i manifestu.
+    let lk: lock::Lock = lock::acquire(root, false, lock::wait_ms(60000))
+    if !lk.ok is return dfail(lk.error) end
+    let r: DeriveResult = derive_locked(root, base_tag, changes_dir, new_tag)
+    lock::release(lk)
+    return r
+end
+
+fn derive_locked(root: string, base_tag: string, changes_dir: string, new_tag: string) -> DeriveResult is
     if !repo::valid_tag(base_tag) is return dfail("niepoprawna nazwa taga bazowego: '" + base_tag + "'") end
     if !repo::valid_tag(new_tag) is return dfail("niepoprawna nazwa nowego taga: '" + new_tag + "'") end
     if base_tag == new_tag is return dfail("nowy tag musi różnić się od bazowego ('" + base_tag + "')") end

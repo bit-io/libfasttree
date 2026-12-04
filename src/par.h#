@@ -1,0 +1,105 @@
+using "2027"
+use "std -> conc" from "conc"
+use "std -> env" from "env"
+mod text
+
+;; ── par — równoległe mapowanie zadań (0.9) ───────────────────────────────────
+;;
+;; Cienka nakładka na `std -> conc` (grupy zadań + kanały, wątki OS). Zadania
+;; dzielą pamięć — dlatego wszystko, co wraca do wywołującego, wraca KANAŁEM
+;; (napis "<indeks>\t<wynik>"), a nie przez współdzielone tablice.
+;;
+;; Domyślnie `jobs() == 1`, czyli ścieżka sekwencyjna identyczna jak przed 0.9.
+;; Równoległość włącza się jawnie: FASTTREE_JOBS=N (albo `--jobs N` w CLI).
+;; Powód: współbieżność runtime'u H# nie była tu zweryfikowana na prawdziwym
+;; kompilatorze — najpierw uruchom `scripts/run-tests.sh par`, potem podnieś N.
+
+pub fn jobs() -> int is
+    let v: string = env::get("FASTTREE_JOBS")
+    if v == "" is return 1 end
+    let n: int = text::parse_int(v, 1)
+    if n < 1 is return 1 end
+    if n > 64 is return 64 end
+    return n
+end
+
+;; Wykonuje f(jobs[i], worker_id) dla każdego i; zwraca wyniki w kolejności wejścia.
+;; `worker_id` jest stały dla wątku (0..workers-1) — do unikalnych nazw plików
+;; tymczasowych. Pusty wynik ("") oznacza, że zadanie nie zwróciło nic (np. wątek
+;; zakończył się panic) — wywołujący MUSI to traktować jako błąd.
+pub fn map(items: [string], workers: int, f: fn(string, int) -> string) -> [string] is
+    let n: int = items.len()
+    let mut results: [string] = []
+    let mut k: int = 0
+    while k < n is
+        results.push("")
+        k += 1
+    end
+    if n == 0 is return results end
+    let mut w: int = workers
+    if w > n is w = n end
+    if w <= 1 is
+        let mut i: int = 0
+        while i < n is
+            results[i] = f(items[i], 0)
+            i += 1
+        end
+        return results
+    end
+
+    let q = conc::chan(n, 0)
+    let ids = conc::chan(w, 0)
+    let out = conc::chan(n, "")
+    let mut qi: int = 0
+    while qi < n is
+        conc::send(q, qi)
+        qi += 1
+    end
+    conc::close(q)
+    let mut wi: int = 0
+    while wi < w is
+        conc::send(ids, wi)
+        wi += 1
+    end
+
+    let g = conc::group()
+    let mut s: int = 0
+    while s < w is
+        conc::spawn(g, |x: conc::Group| -> err is
+            let (wid, ie) = conc::recv(ids)
+            let mut more: bool = true
+            while more is
+                let (idx, qe) = conc::recv(q)
+                if qe != "" is
+                    more = false
+                else is
+                    let r: string = f(items[idx], wid)
+                    conc::send(out, text::istr(idx) + "\t" + r)
+                end
+            end
+            return ""
+        end)
+        s += 1
+    end
+    let je: err = conc::join(g)
+
+    let mut got: int = 0
+    let mut reading: bool = true
+    while reading && got < n is
+        let (line, re) = conc::recv_in(out, conc::group(), 2000)
+        if re != "" is
+            reading = false
+        else is
+            let tab: int = text::find(line, "\t")
+            if tab > 0 is
+                let ln: int = line.len()
+                let idx2: int = text::parse_int(line[0..tab], -1)
+                if idx2 >= 0 && idx2 < n is
+                    results[idx2] = line[tab + 1..ln]
+                end
+            end
+            got += 1
+        end
+    end
+    return results
+end

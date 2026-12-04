@@ -4,6 +4,8 @@ mod chunker
 mod store
 mod sys
 mod json
+mod par
+use "std -> env" from "env"
 use "std -> fs" from "fs"
 use "std -> collections" from "col"
 
@@ -104,50 +106,233 @@ fn fail_build(msg: string) -> BuildResult is
     return BuildResult { ok: false, error: msg, manifest: empty_manifest() }
 end
 
+;; ── Chunkowanie pliku do store'a (0.9: okienkowe + równoległe) ───────────────
+
+pub struct FileChunks is
+    pub ok:     bool
+    pub error:  string
+    pub hashes: [string]
+end
+
+fn fc_fail(msg: string) -> FileChunks is
+    return FileChunks { ok: false, error: msg, hashes: [] }
+end
+
+;; Rozmiar okna czytania (FASTTREE_WINDOW_KB, domyślnie 4096 KiB = 32 MiB RAM w
+;; `[int]`). Nie mniejszy niż 2 * max_size — inaczej okno mogłoby nie zawierać
+;; żadnego cięcia i chunker nie robiłby postępu.
+pub fn window_bytes(cfg: chunker::ChunkerConfig) -> int is
+    let kb: int = text::parse_int(env::get("FASTTREE_WINDOW_KB"), 4096)
+    let mut w: int = kb * 1024
+    let minw: int = chunker::min_window(cfg)
+    if w < minw is w = minw end
+    return w
+end
+
+;; Zapisuje zakresy `ranges` bufora `data` do store'a (bez kopiowania podtablic).
+fn put_all(s: store::Store, data: [int], ranges: [chunker::Range], wid: int) -> FileChunks is
+    let mut hashes: [string] = []
+    let n: int = ranges.len()
+    let mut i: int = 0
+    while i < n is
+        let r: chunker::Range = ranges[i]
+        i += 1
+        let off: int = r.offset
+        let sz: int = r.size
+        let pr: store::PutResult = store::put_range(s, data, off, sz, wid)
+        if !pr.ok is return fc_fail(pr.error) end
+        hashes.push(pr.hash)
+    end
+    return FileChunks { ok: true, error: "", hashes: hashes }
+end
+
+;; Chunkuje plik `full` (o rozmiarze `size`) i zapisuje chunki do `s`.
+;; Pliki mieszczące się w oknie są czytane w całości (jak dawniej); większe —
+;; oknami przez `dd`, ze stanem chunkera przenoszonym między oknami
+;; (`chunker::scan`), więc zużycie pamięci nie zależy od rozmiaru pliku, a
+;; granice chunków są IDENTYCZNE jak w trybie monolitycznym.
+;; `wid` — numer wątku roboczego (0 w kodzie sekwencyjnym).
+pub fn chunk_file_store(full: string, size: int, s: store::Store, cfg: chunker::ChunkerConfig, wid: int) -> FileChunks is
+    let win: int = window_bytes(cfg)
+    if size <= win is
+        let b: bytes = fs::read_bytes(full)
+        let data: [int] = store::bytes_to_ints(b)
+        let ranges: [chunker::Range] = chunker::chunk_ranges(data, cfg)
+        return put_all(s, data, ranges, wid)
+    end
+    let mut acc: [string] = []
+    let tmpw: string = text::path_join(sys::tmp_dir(), "fasttree-win-" + text::istr(sys::pid()) + "-" + text::istr(wid))
+    let mut abs0: int = 0
+    let mut h0: u64 = 0
+    let mut more: bool = true
+    while more is
+        let mut want: int = size - abs0
+        if want > win is want = win end
+        let r: sys::Exec = sys::exec("dd if=" + sys::sq(full) + " of=" + sys::sq(tmpw) + " iflag=skip_bytes,count_bytes skip=" + text::istr(abs0) + " count=" + text::istr(want) + " status=none")
+        if r.code != 0 is
+            sys::rm_f(tmpw)
+            return fc_fail("czytanie okna pliku '" + full + "' (dd, GNU coreutils) nie powiodło się: " + r.out)
+        end
+        let wb: bytes = fs::read_bytes(tmpw)
+        let data: [int] = store::bytes_to_ints(wb)
+        let dn: int = data.len()
+        let is_last: bool = abs0 + dn >= size || dn < want
+        let sc: chunker::ScanResult = chunker::scan(data, cfg, h0, is_last)
+        let rg: [chunker::Range] = sc.ranges
+        let pr: FileChunks = put_all(s, data, rg, wid)
+        if !pr.ok is
+            sys::rm_f(tmpw)
+            return pr
+        end
+        let ph: [string] = pr.hashes
+        let pn: int = ph.len()
+        let mut k: int = 0
+        while k < pn is
+            acc.push(ph[k])
+            k += 1
+        end
+        if is_last is
+            more = false
+        else is
+            let os: int = sc.open_start
+            if os <= 0 is
+                sys::rm_f(tmpw)
+                return fc_fail("chunker nie zrobił postępu w oknie pliku '" + full + "' (zbyt małe FASTTREE_WINDOW_KB?)")
+            end
+            abs0 += os
+            let hn: u64 = sc.h_open
+            h0 = hn
+        end
+    end
+    sys::rm_f(tmpw)
+    return FileChunks { ok: true, error: "", hashes: acc }
+end
+
+;; Wynik zadania dla workerów równoległych: "ok:<h1>,<h2>,..." albo "err:<komunikat>".
+fn encode_chunks(r: FileChunks) -> string is
+    if !r.ok is return "err:" + r.error end
+    return "ok:" + text::join(r.hashes, ",")
+end
+
+fn decode_chunks(res: string) -> FileChunks is
+    if res == "" is return fc_fail("zadanie chunkowania nie zwróciło wyniku (wątek roboczy zakończył się błędem)") end
+    let n: int = res.len()
+    if text::starts_with(res, "err:") is return fc_fail(res[4..n]) end
+    if !text::starts_with(res, "ok:") is return fc_fail("niepoprawny wynik zadania chunkowania") end
+    let rest: string = res[3..n]
+    if rest == "" is return FileChunks { ok: true, error: "", hashes: [] } end
+    return FileChunks { ok: true, error: "", hashes: text::split(rest, ",") }
+end
+
+fn job_run(source_dir: string, rels: [string], sizes: [int], s: store::Store, cfg: chunker::ChunkerConfig, job: string, wid: int) -> string is
+    let idx: int = text::parse_int(job, -1)
+    if idx < 0 is return "err:niepoprawne zadanie" end
+    let full: string = text::path_join(source_dir, rels[idx])
+    let sz: int = sizes[idx]
+    return encode_chunks(chunk_file_store(full, sz, s, cfg, wid))
+end
+
 ;; Przechodzi po `source_dir`, dzieli pliki na chunki (FastCDC), zapisuje je
-;; do `s` (automatyczny dedup) i buduje manifest.
+;; do `s` (automatyczny dedup) i buduje manifest. Przy FASTTREE_JOBS > 1 (albo
+;; `--jobs N`) pliki są chunkowane równolegle; wynik jest ten sam, bo wpisy i
+;; tak są na końcu sortowane po `path`.
 pub fn build_cfg(source_dir: string, s: store::Store, cfg: chunker::ChunkerConfig) -> BuildResult is
     let tr: sys::TreeResult = sys::list_tree(source_dir)
     if !tr.ok is return fail_build(tr.error) end
     let mut entries: [FileEntry] = []
+    let mut rels: [string] = []
+    let mut sizes: [int] = []
+    let mut slots: [int] = []
+    let mut modes: [string] = []
     let n: int = tr.entries.len()
     let mut i: int = 0
     while i < n is
         let t: sys::TreeEntry = tr.entries[i]
         let kind: string = t.kind
         let rel: string = t.path
+        ;; 0.9: `list_tree` parsuje już poprawnie ścieżki z TAB/LF, ale materializacja
+        ;; świadomie odrzuca znaki sterujące (text::safe_rel_path) — lepiej odmówić
+        ;; teraz, z nazwą pliku, niż zbudować manifest, którego nie da się wdrożyć.
+        if !text::safe_rel_path(rel) is
+            return fail_build("ścieżka z niedozwolonymi znakami sterującymi (np. TAB/LF) w '" + source_dir + "': '" + rel + "' — taki manifest nie dałby się zmaterializować")
+        end
         if kind == "d" is
             entries.push(FileEntry { path: rel, mode: "directory", size: 0, chunks: [], link_target: "" })
         else if kind == "l" is
             entries.push(FileEntry { path: rel, mode: "symlink", size: 0, chunks: [], link_target: t.target })
         else is
-            let full: string = text::path_join(source_dir, rel)
-            let b: bytes = fs::read_bytes(full)
-            let data: [int] = store::bytes_to_ints(b)
-            let ranges: [chunker::Range] = chunker::chunk_ranges(data, cfg)
-            let mut hashes: [string] = []
-            for r in ranges is
-                let off: int = r.offset
-                let stop: int = r.offset + r.size
-                let part: [int] = data[off..stop]
-                let pr: store::PutResult = store::put(s, part)
-                if !pr.ok is return fail_build("zapis chunku dla '" + rel + "': " + pr.error) end
-                hashes.push(pr.hash)
-            end
             let md: int = t.mode
             let ub: int = (md / 64) % 2
             let mut mode: string = "regular"
             if ub == 1 is mode = "executable" end
-            entries.push(FileEntry { path: rel, mode: mode, size: t.size, chunks: hashes, link_target: "" })
+            slots.push(entries.len())
+            rels.push(rel)
+            sizes.push(t.size)
+            modes.push(mode)
+            entries.push(FileEntry { path: rel, mode: mode, size: t.size, chunks: [], link_target: "" })
         end
         i += 1
     end
+
+    let nf: int = rels.len()
+    let workers: int = par::jobs()
+    let mut results: [FileChunks] = []
+    if workers <= 1 || nf <= 1 is
+        let mut j: int = 0
+        while j < nf is
+            let full: string = text::path_join(source_dir, rels[j])
+            let fcs: FileChunks = chunk_file_store(full, sizes[j], s, cfg, 0)
+            if !fcs.ok is return fail_build("zapis chunku dla '" + rels[j] + "': " + fcs.error) end
+            results.push(fcs)
+            j += 1
+        end
+    else is
+        let mut jobs: [string] = []
+        let mut q: int = 0
+        while q < nf is
+            jobs.push(text::istr(q))
+            q += 1
+        end
+        let raw: [string] = par::map(jobs, workers, |job: string, wid: int| -> string is
+            return job_run(source_dir, rels, sizes, s, cfg, job, wid)
+        end)
+        let mut j2: int = 0
+        while j2 < nf is
+            let fcs2: FileChunks = decode_chunks(raw[j2])
+            if !fcs2.ok is return fail_build("zapis chunku dla '" + rels[j2] + "': " + fcs2.error) end
+            results.push(fcs2)
+            j2 += 1
+        end
+    end
+
+    let mut k: int = 0
+    while k < nf is
+        let fr: FileChunks = results[k]
+        entries[slots[k]] = FileEntry { path: rels[k], mode: modes[k], size: sizes[k], chunks: fr.hashes, link_target: "" }
+        k += 1
+    end
+    ;; Chunki muszą być na nośniku ZANIM powstanie manifest, który się do nich odwołuje.
+    let fl: bool = store::flush(s)
     let sorted: [FileEntry] = sort_entries(entries)
     let m: Manifest = Manifest {
         format_version: format_version(), hash_algo: hashing::algo_name(),
         min_size: cfg.min_size, avg_size: cfg.avg_size, max_size: cfg.max_size,
         root: compute_root(sorted), entries: sorted }
     return BuildResult { ok: true, error: "", manifest: m }
+end
+
+;; Ostrzeżenie ("" = zgodne), gdy dwa manifesty mają różne parametry FastCDC:
+;; te same dane dałyby różne chunki, więc dedup między nimi nie działa, a `diff`
+;; pokazałby "zmienione" pliki, które w treści są identyczne.
+pub fn chunker_mismatch(a: Manifest, b: Manifest) -> string is
+    let a1: int = a.min_size
+    let a2: int = a.avg_size
+    let a3: int = a.max_size
+    let b1: int = b.min_size
+    let b2: int = b.avg_size
+    let b3: int = b.max_size
+    if a1 == b1 && a2 == b2 && a3 == b3 is return "" end
+    return "manifesty mają różne parametry FastCDC (min/avg/max " + text::istr(a1) + "/" + text::istr(a2) + "/" + text::istr(a3) + " vs " + text::istr(b1) + "/" + text::istr(b2) + "/" + text::istr(b3) + ") — deduplikacja między nimi nie działa, a diff może pokazać zmiany plików o identycznej treści"
 end
 
 pub fn build_default(source_dir: string, s: store::Store) -> BuildResult is
@@ -284,6 +469,29 @@ pub struct DiffEntry is
     pub reused_chunks: int
 end
 
+;; Czy wpis się zmienił (tryb, cel symlinku albo lista chunków). Bez haszowania:
+;; `entry_hash` w czystym H# jest drogi, a (0.9) nie obejmuje `link_target`, więc
+;; zmiana celu symlinku byłaby w `diff` niewidoczna.
+fn entry_changed(a: FileEntry, b: FileEntry) -> bool is
+    let am: string = a.mode
+    let bm: string = b.mode
+    if am != bm is return true end
+    let at: string = a.link_target
+    let bt: string = b.link_target
+    if at != bt is return true end
+    let an: int = a.chunks.len()
+    let bn: int = b.chunks.len()
+    if an != bn is return true end
+    let mut i: int = 0
+    while i < an is
+        let x: string = a.chunks[i]
+        let y: string = b.chunks[i]
+        if x != y is return true end
+        i += 1
+    end
+    return false
+end
+
 ;; Porównanie na poziomie plików i chunków: O(liczba wpisów), nie O(rozmiar).
 pub fn diff(old: Manifest, nw: Manifest) -> [DiffEntry] is
     let mut out: [DiffEntry] = []
@@ -307,7 +515,7 @@ pub fn diff(old: Manifest, nw: Manifest) -> [DiffEntry] is
         else is
             let oi: int = text::parse_int(col::hashmap_get(old_idx, np), 0)
             let oe: FileEntry = old.entries[oi]
-            if entry_hash(oe) != entry_hash(ne) is
+            if entry_changed(oe, ne) is
                 let mut oset = col::hashmap_new()
                 for c in oe.chunks is
                     oset = col::hashmap_insert(oset, c, "1")

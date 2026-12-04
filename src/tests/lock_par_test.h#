@@ -1,0 +1,72 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+mod check
+mod text
+mod sys
+mod lock
+mod par
+
+fn fresh(name: string) -> string is
+    let root: string = text::path_join(sys::tmp_dir(), "fasttree-h-lock-" + name + "-" + text::istr(sys::pid()))
+    sys::rm_rf(root)
+    fs::mkdir(root)
+    return root
+end
+
+#[test]
+fn shared_locks_coexist_and_exclude_exclusive() is
+    let root: string = fresh("a")
+    let s1: lock::Lock = lock::acquire(root, false, 0)
+    let s2: lock::Lock = lock::acquire(root, false, 0)
+    test::assert_true(s1.ok)
+    test::assert_true(s2.ok)
+    let ex: lock::Lock = lock::acquire(root, true, 0)
+    test::assert_false(ex.ok)
+    test::assert_true(text::contains(ex.error, "zajęte"))
+    lock::release(s1)
+    lock::release(s2)
+    let ex2: lock::Lock = lock::acquire(root, true, 0)
+    test::assert_true(ex2.ok)
+    ;; wyłączna blokuje też współdzieloną
+    let s3: lock::Lock = lock::acquire(root, false, 0)
+    test::assert_false(s3.ok)
+    lock::release(ex2)
+    sys::rm_rf(root)
+end
+
+fn square(job: string, wid: int) -> string is
+    let n: int = text::parse_int(job, 0)
+    return text::istr(n * n)
+end
+
+#[test]
+fn par_map_keeps_input_order_sequential() is
+    let jobs: [string] = ["1", "2", "3", "4", "5"]
+    let r: [string] = par::map(jobs, 1, |j: string, w: int| -> string is
+        return square(j, w)
+    end)
+    check::eq(text::join(r, ","), "1,4,9,16,25")
+end
+
+#[test]
+fn par_map_keeps_input_order_parallel() is
+    let mut jobs: [string] = []
+    let mut i: int = 0
+    while i < 40 is
+        jobs.push(text::istr(i))
+        i += 1
+    end
+    let r: [string] = par::map(jobs, 4, |j: string, w: int| -> string is
+        return square(j, w)
+    end)
+    let mut expect: [string] = []
+    let mut k: int = 0
+    while k < 40 is
+        expect.push(text::istr(k * k))
+        k += 1
+    end
+    check::eq(text::join(r, ","), text::join(expect, ","))
+end
+
+fn main() is
+end

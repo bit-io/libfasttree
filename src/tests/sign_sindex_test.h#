@@ -1,0 +1,64 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+mod check
+mod text
+mod sys
+mod store
+mod manifest
+mod sign
+mod sindex
+
+fn fresh(name: string) -> string is
+    let root: string = text::path_join(sys::tmp_dir(), "fasttree-h-sig-" + name + "-" + text::istr(sys::pid()))
+    sys::rm_rf(root)
+    fs::mkdir(text::path_join(root, "manifests"))
+    return root
+end
+
+#[test]
+fn manifest_signature_roundtrip_and_tamper_detection() is
+    if !sys::have_tool("ssh-keygen") is return end
+    let root: string = fresh("ssh")
+    let key: string = root + "/key"
+    let r: sys::Exec = sys::exec("ssh-keygen -q -t ed25519 -N '' -f " + sys::sq(key) + " < /dev/null")
+    check::eq(text::istr(r.code), "0")
+    let pubkey: string = text::trim(fs::read(key + ".pub"))
+    let allowed: string = root + "/allowed"
+    let w: bool = fs::write(allowed, "fasttree " + pubkey + "\n")
+    let mp: string = manifest::manifest_path_in(root, "v1")
+    let w2: bool = fs::write(mp, "{\"tag\":\"v1\"}")
+    check::eq(sign::sign_manifest(root, "v1", key), "")
+    check::eq(sign::verify_manifest(root, "v1", allowed, "fasttree"), "")
+    ;; podmiana treści manifestu unieważnia podpis
+    let w3: bool = fs::write(mp, "{\"tag\":\"v1\",\"x\":1}")
+    test::assert_true(sign::verify_manifest(root, "v1", allowed, "fasttree") != "")
+    ;; brak podpisu
+    let w4: bool = fs::write(manifest::manifest_path_in(root, "v2"), "{}")
+    test::assert_true(text::contains(sign::verify_manifest(root, "v2", allowed, "fasttree"), "nie jest podpisany"))
+    sys::rm_rf(root)
+end
+
+#[test]
+fn index_is_cache_invalidated_by_changes() is
+    let root: string = fresh("idx")
+    let o: store::OpenResult = store::open(text::path_join(root, "store"))
+    let p1: store::PutResult = store::put(o.store, [1, 2, 3])
+    let p2: store::PutResult = store::put(o.store, [4, 5])
+    let scan: [store::ObjInfo] = store::scan_objects(o.store)
+    check::eq(text::istr(scan.len()), "2")
+    ;; encode/decode: ten sam odcisk => te same obiekty, inny odcisk => odrzucone
+    let enc: string = sindex::encode(scan, "fp1")
+    let ok: sindex::ParsedIndex = sindex::decode(enc, "fp1")
+    test::assert_true(ok.ok)
+    check::eq(text::istr(ok.objs.len()), "2")
+    test::assert_false(sindex::decode(enc, "fp2").ok)
+    ;; odcisk zmienia się po dodaniu obiektu do nowego shardu
+    let before: string = sindex::fingerprint(o.store)
+    sys::exec("sleep 0.05")
+    let p3: store::PutResult = store::put(o.store, [7, 7, 7, 7, 7, 7])
+    test::assert_true(sindex::fingerprint(o.store) != before)
+    sys::rm_rf(root)
+end
+
+fn main() is
+end

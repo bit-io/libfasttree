@@ -221,6 +221,7 @@ pub fn remove_tag(root: string, tag: string) -> RepoResult is
     if current_tag(root) == tag is return rerr("tag '" + tag + "' jest aktywny (CURRENT_TAG) — najpierw wdróż inny") end
     if is_pinned(root, tag) is return rerr("tag '" + tag + "' jest przypięty — najpierw 'fasttree unpin'") end
     sys::rm_f(mpath)
+    sys::rm_f(mpath + ".sig")
     let base: string = text::path_join(text::path_join(root, "deployments"), tag)
     sys::rm_f(base + ".erofs")
     sys::rm_f(base + ".erofs.digest")

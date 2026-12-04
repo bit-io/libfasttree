@@ -880,9 +880,16 @@ end
 
 ;; Hash dowolnego bufora bajtów -> 32 bajty.
 pub fn hash(data: [int]) -> [int] is
-    let n: int = data.len()
+    let n0: int = data.len()
+    return hash_range(data, 0, n0)
+end
+
+;; Hash zakresu [base, base+n) bufora BEZ kopiowania podtablicy (0.9: chunker
+;; zwraca zakresy, a hashowanie chunku, który już jest w store, nie powinno
+;; alokować kopii). Wynik identyczny z hash(data[base..base+n]).
+pub fn hash_range(data: [int], base: int, n: int) -> [int] is
     if n <= 1024 is
-        return root_bytes(chunk_out(data, 0, n, 0))
+        return root_bytes(chunk_out(data, base, n, 0))
     end
     let nchunks: int = (n + 1023) / 1024
     ;; stos CV-ów (lewe poddrzewa) z jawnym wskaźnikiem `sp` — `.pop()` na
@@ -891,7 +898,7 @@ pub fn hash(data: [int]) -> [int] is
     let mut sp: int = 0
     let mut ci: int = 0
     while ci < nchunks - 1 is
-        let o: Out = chunk_out(data, ci * 1024, 1024, ci)
+        let o: Out = chunk_out(data, base + ci * 1024, 1024, ci)
         let mut cv: [int] = out_cv(o)
         let mut total: int = ci + 1
         while (total & 1) == 0 is
@@ -910,7 +917,7 @@ pub fn hash(data: [int]) -> [int] is
         ci += 1
     end
     let lastoff: int = (nchunks - 1) * 1024
-    let mut cur: Out = chunk_out(data, lastoff, n - lastoff, nchunks - 1)
+    let mut cur: Out = chunk_out(data, base + lastoff, n - lastoff, nchunks - 1)
     let mut rem: int = sp
     while rem > 0 is
         rem -= 1

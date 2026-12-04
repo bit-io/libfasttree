@@ -22,6 +22,9 @@ mod tools
 mod deployment
 mod api
 mod lcli
+mod sindex
+mod sign
+use "std -> env" from "env"
 use "std -> fs" from "fs"
 
 ;; CLI `fasttree` Każda komenda zwraca kod wyjścia procesu
@@ -138,16 +141,64 @@ pub fn cmd_deploy(tag: string, atomic: bool) -> int is
     return 0
 end
 
-pub fn cmd_gc(dry_run: bool) -> int is
+pub fn cmd_gc(dry_run: bool, grace_secs: int) -> int is
     ensure_layout()
     let mut flag: string = ""
     if dry_run is flag = " --dry-run" end
     say("[fasttree] gc" + flag + ": liczę live-set (CURRENT_TAG + pins.json)...")
-    let r: gc::GcResult = gc::run_gc(root_dir(), dry_run)
+    let r: gc::GcResult = gc::run_gc_opts(root_dir(), dry_run, grace_secs)
     if !r.ok is return fail(r.error) end
     let mut verb: string = "usunięto"
     if dry_run is verb = "zostałoby usuniętych" end
     say("[fasttree] przeskanowano " + text::istr(r.scanned_objects) + " obiektów, " + text::istr(r.live_objects) + " żywych, " + verb + " " + text::istr(r.deleted_objects) + " (" + text::istr(r.freed_bytes) + " B)")
+    let yo: int = r.young_objects
+    if yo > 0 is
+        say("[fasttree] zostawiono " + text::istr(yo) + " świeżych sierot (młodszych niż " + text::istr(grace_secs) + " s, --grace)")
+    end
+    let w: string = r.warning
+    if w != "" is sys::eprint("[fasttree] ostrzeżenie: " + w) end
+    return 0
+end
+
+;; Indeks store (INDEX): `index` = pokaż/odśwież jeśli nieważny, `--rebuild` = wymuś.
+pub fn cmd_index(rebuild: bool) -> int is
+    ensure_layout()
+    let o: store::OpenResult = store::open(text::path_join(root_dir(), "store"))
+    if !o.ok is return fail(o.error) end
+    if rebuild is
+        let n: int = sindex::rebuild(o.store)
+        if n < 0 is return fail("nie zapisano indeksu (store zmieniał się w ostatnich 3 s) — spróbuj ponownie") end
+        say("[fasttree] index: zapisano " + text::istr(n) + " obiektów do " + sindex::index_path(o.store))
+        return 0
+    end
+    let objs: [store::ObjInfo] = sindex::load_or_scan(o.store, true)
+    say("[fasttree] index: " + text::istr(objs.len()) + " obiektów (" + sindex::index_path(o.store) + ")")
+    return 0
+end
+
+;; Podpis manifestu (ssh-keygen -Y sign). Klucz: --key albo FASTTREE_SIGN_KEY.
+pub fn cmd_sign(tag: string, key: string) -> int is
+    ensure_layout()
+    let mut k: string = key
+    if k == "" is k = env::get("FASTTREE_SIGN_KEY") end
+    if k == "" is return fail("podaj klucz: --key <plik> albo FASTTREE_SIGN_KEY") end
+    let e: string = sign::sign_manifest(root_dir(), sanitize_tag(tag), k)
+    if e != "" is return fail(e) end
+    say("[fasttree] podpisano manifest '" + tag + "' (" + sign::sig_path(root_dir(), sanitize_tag(tag)) + ")")
+    return 0
+end
+
+;; Weryfikacja podpisu: --allowed albo FASTTREE_ALLOWED_SIGNERS, --identity albo FASTTREE_SIGNER_ID.
+pub fn cmd_verify_sig(tag: string, allowed: string, identity: string) -> int is
+    ensure_layout()
+    let mut a: string = allowed
+    if a == "" is a = env::get("FASTTREE_ALLOWED_SIGNERS") end
+    if a == "" is return fail("podaj plik allowed_signers: --allowed <plik> albo FASTTREE_ALLOWED_SIGNERS") end
+    let mut id: string = identity
+    if id == "" is id = sign::signer_id() end
+    let e: string = sign::verify_manifest(root_dir(), sanitize_tag(tag), a, id)
+    if e != "" is return fail(e) end
+    say("[fasttree] podpis manifestu '" + tag + "' jest ważny")
     return 0
 end
 
@@ -429,6 +480,8 @@ pub fn cmd_diff(a: string, b: string) -> int is
     if !ma.ok is return fail(ma.error) end
     let mb: manifest::ParseResult = manifest::load(manifest_path(sanitize_tag(b)))
     if !mb.ok is return fail(mb.error) end
+    let mm: string = manifest::chunker_mismatch(ma.manifest, mb.manifest)
+    if mm != "" is sys::eprint("[fasttree] ostrzeżenie: " + mm) end
     let d: [manifest::DiffEntry] = manifest::diff(ma.manifest, mb.manifest)
     let dn: int = d.len()
     if dn == 0 is
@@ -540,7 +593,7 @@ pub fn cmd_stats(tag: string) -> int is
 end
 
 pub fn usage() -> string is
-    return "fasttree — content-addressable następca OSTree\n\nUżycie:\n  fasttree pull <registry>/<repo>:<tag> [--as <nazwa>]\n  fasttree status [--diff]\n  fasttree deploy <tag> [--atomic]\n  fasttree pin <tag> \"<notatka>\"\n  fasttree gc [--dry-run]\n  fasttree overlay create <nazwa> [--ephemeral]\n  fasttree overlay remove <nazwa>\n  fasttree overlay list\n  fasttree overlay diff <nazwa>\n  fasttree snapshot <katalog> <tag>\n  fasttree list\n  fasttree stats [tag]\n  fasttree fsck [--repair]\n  fasttree verify <tag>\n  fasttree diff <tag-a> <tag-b>\n  fasttree checkout <tag> <katalog>\n  fasttree rollback\n  fasttree pins\n  fasttree unpin <tag>\n  fasttree rm <tag>\n  fasttree derive <tag-bazowy> <katalog-zmian> <nowy-tag>\n  fasttree overlay commit <nazwa> <nowy-tag>\n  fasttree version"
+    return "fasttree — content-addressable następca OSTree\n\nUżycie:\n  fasttree pull <registry>/<repo>:<tag> [--as <nazwa>]\n  fasttree status [--diff]\n  fasttree deploy <tag> [--atomic]\n  fasttree pin <tag> \"<notatka>\"\n  fasttree gc [--dry-run] [--grace <sekundy>]\n  fasttree overlay create <nazwa> [--ephemeral]\n  fasttree overlay remove <nazwa>\n  fasttree overlay list\n  fasttree overlay diff <nazwa>\n  fasttree snapshot <katalog> <tag>\n  fasttree list\n  fasttree stats [tag]\n  fasttree fsck [--repair]\n  fasttree verify <tag>\n  fasttree diff <tag-a> <tag-b>\n  fasttree checkout <tag> <katalog>\n  fasttree rollback\n  fasttree pins\n  fasttree unpin <tag>\n  fasttree rm <tag>\n  fasttree derive <tag-bazowy> <katalog-zmian> <nowy-tag>\n  fasttree overlay commit <nazwa> <nowy-tag>\n  fasttree index [--rebuild]\n  fasttree sign <tag> [--key <plik>]\n  fasttree verify-sig <tag> [--allowed <plik>] [--identity <id>]\n  fasttree version\n\nOpcje globalne:\n  --jobs <N>        równoległość (chunkowanie, fsck, pobieranie warstw); domyślnie 1\n  --compress zstd   nowe obiekty zapisywane jako .zst (podnosi FORMAT store do 2)"
 end
 
 fn flag_value(args: [string], flag: string) -> string is
@@ -568,6 +621,11 @@ pub fn run(args: [string]) -> int is
         return 1
     end
     let cmd: string = args[0]
+    ;; Opcje globalne 0.9 -> zmienne środowiskowe czytane przez par/store.
+    let jv: string = flag_value(args, "--jobs")
+    if jv != "" is env::set("FASTTREE_JOBS", jv) end
+    let cv: string = flag_value(args, "--compress")
+    if cv != "" is env::set("FASTTREE_COMPRESS", cv) end
     if lcli::is_legendary_cmd(cmd) is return lcli::run(args) end
     if cmd == "pull" is
         if n < 2 is
@@ -591,7 +649,27 @@ pub fn run(args: [string]) -> int is
         end
         return cmd_pin(args[1], args[2])
     end
-    if cmd == "gc" is return cmd_gc(has_flag(args, "--dry-run")) end
+    if cmd == "gc" is
+        let gv: string = flag_value(args, "--grace")
+        let mut grace: int = 600
+        if gv != "" is grace = text::parse_int(gv, 600) end
+        return cmd_gc(has_flag(args, "--dry-run"), grace)
+    end
+    if cmd == "index" is return cmd_index(has_flag(args, "--rebuild")) end
+    if cmd == "sign" is
+        if n < 2 is
+            say(usage())
+            return 1
+        end
+        return cmd_sign(args[1], flag_value(args, "--key"))
+    end
+    if cmd == "verify-sig" is
+        if n < 2 is
+            say(usage())
+            return 1
+        end
+        return cmd_verify_sig(args[1], flag_value(args, "--allowed"), flag_value(args, "--identity"))
+    end
     if cmd == "version" || cmd == "--version" is
         say("fasttree " + version())
         return 0

@@ -1,0 +1,48 @@
+using "2027"
+use "std -> posix" from "posix"
+use "std -> env" from "env"
+
+;; ── dur — trwałość zapisów (0.9) ─────────────────────────────────────────────
+;;
+;; Po utracie zasilania `rename(tmp, path)` bez wcześniejszego `fsync(tmp)` może
+;; zostawić pusty plik o poprawnej nazwie. Dla CAS to groźne: `store::put` uzna
+;; taki obiekt za istniejący (dedup) i uszkodzenie wyjdzie dopiero przy `fsck`.
+;;
+;; Moduł jest w edycji 2027 (używa `std -> posix`), bo potrzebuje natywnego
+;; `fsync(2)` bez forka `sh`. Pozostałe moduły (edycja 2026) wołają go przez
+;; proste typy (bool/string) — edycje nie przeciekają.
+;;
+;; Tryby (zmienna FASTTREE_FSYNC):
+;;   "always" — fsync pliku przy KAŻDYM zapisie obiektu (najwolniej, najbezpieczniej)
+;;   "batch"  — (domyślnie) obiekty bez fsync, ale wywołujący (snapshot/pull/derive)
+;;              robi `syncfs` całego store przed zapisem manifestu; manifesty,
+;;              CURRENT_TAG i inne pliki sterujące zawsze mają fsync
+;;   "off"    — wyłączone (testy, tmpfs)
+
+pub fn mode() -> string is
+    let v: string = env::get("FASTTREE_FSYNC")
+    if v == "always" || v == "off" is return v end
+    return "batch"
+end
+
+;; fsync(2) na pliku LUB katalogu (open O_RDONLY wystarcza w Linuksie).
+;; Zwraca false przy błędzie; wywołujący decyduje, czy to krytyczne.
+pub fn fsync_path(path: string) -> bool is
+    let (fd, oe) = posix::open(path, posix::O_RDONLY, 0)
+    if oe != "" is return false end
+    let se: err = posix::fsync(fd)
+    let ce: err = posix::close(fd)
+    return se == ""
+end
+
+;; fsync(2) pliku sterującego (manifest, CURRENT_TAG, FORMAT) — respektuje "off".
+pub fn fsync_control(path: string) -> bool is
+    if mode() == "off" is return true end
+    return fsync_path(path)
+end
+
+;; fsync(2) pliku-obiektu CAS — tylko w trybie "always".
+pub fn fsync_object(path: string) -> bool is
+    if mode() != "always" is return true end
+    return fsync_path(path)
+end

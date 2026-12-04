@@ -95,6 +95,18 @@ pub fn hash_bytes(data: [int]) -> string is
     return hex_of(blake3::hash(data))
 end
 
+;; Skrót zakresu [base, base+n) bufora — bez kopiowania podtablicy dla BLAKE3.
+;; (SHA-256 z runtime'u wymaga `bytes`, więc tam kopia jest nieunikniona.)
+pub fn hash_range(data: [int], base: int, n: int) -> string is
+    if algo_name() == "sha256-fallback" is
+        let stop: int = base + n
+        let part: [int] = data[base..stop]
+        let b: bytes = part
+        return crypto::sha256_bytes(b)
+    end
+    return hex_of(blake3::hash_range(data, base, n))
+end
+
 ;; Węzeł wewnętrzny drzewa Merkle: skrót konkatenacji SUROWYCH skrótów dzieci.
 pub fn hash_children(children: [string]) -> string is
     let mut buf: [int] = []

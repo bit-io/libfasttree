@@ -1,7 +1,9 @@
 mod text
 mod hashing
 mod sys
+mod dur
 use "std -> fs" from "fs"
+use "std -> env" from "env"
 
 ;; Lokalny CAS (content-addressable storage), layout zamrożony od v1:
 ;;   <root>/FORMAT                       — wersja layoutu (ASCII)
@@ -9,8 +11,19 @@ use "std -> fs" from "fs"
 ;;                                         bajty chunku, bez nagłówka)
 ;; Layout jest zamrożony: store utworzony przez dowolną wersję 0.x jest w pełni
 ;; czytelny dla każdej innej.
+;;
+;; 0.9 (addytywnie): FORMAT 2 dopuszcza OPCJONALNĄ kompresję obiektu —
+;;   <root>/objects/<hex[0:2]>/<hex[2:]>.zst   — ramka zstd z surowych bajtów chunku.
+;; Hash i nazwa obiektu zawsze dotyczą bajtów NIESKOMPRESOWANYCH, więc dedup,
+;; manifesty i `root` Merkle się nie zmieniają. Nowy store dostaje FORMAT 1 i
+;; zostaje przy nim, dopóki ktoś nie włączy FASTTREE_COMPRESS=zstd — wtedy
+;; `open` podnosi FORMAT do 2 (starsze wersje odmówią otwarcia, zamiast nie
+;; zobaczyć obiektów .zst).
 
 pub fn format_version() -> int is return 1 end
+
+;; Najwyższy FORMAT, który ta wersja potrafi czytać.
+pub fn max_format_version() -> int is return 2 end
 
 pub struct Store is
     pub root:           string
@@ -27,41 +40,74 @@ fn none_store() -> Store is
     return Store { root: "", format_version: 0 }
 end
 
+;; FASTTREE_COMPRESS=zstd — nowe obiekty zapisywane jako .zst (wymaga `zstd` w PATH).
+pub fn compress_enabled() -> bool is
+    return env::get("FASTTREE_COMPRESS") == "zstd"
+end
+
+pub fn zstd_level() -> string is
+    let v: string = env::get("FASTTREE_ZSTD_LEVEL")
+    let n: int = text::parse_int(v, 3)
+    if n < 1 || n > 19 is return "3" end
+    return text::istr(n)
+end
+
 ;; Otwiera (lub tworzy) store pod `root`; odrzuca nowszy lub nieznany FORMAT.
 pub fn open(root: string) -> OpenResult is
     fs::mkdir(text::path_join(root, "objects"))
     let ff: string = text::path_join(root, "FORMAT")
     let cur: int = format_version()
+    let maxv: int = max_format_version()
+    let want_z: bool = compress_enabled()
+    if want_z && !sys::have_tool("zstd") is
+        return OpenResult { ok: false, store: none_store(),
+            error: "FASTTREE_COMPRESS=zstd, ale w PATH nie ma narzędzia 'zstd'." }
+    end
     if fs::exists(ff) is
         let existing: string = text::trim(fs::read(ff))
         let version: int = text::parse_int(existing, -1)
-        if version > cur is
+        if version > maxv is
             return OpenResult { ok: false, store: none_store(),
-                error: "Store pod '" + root + "' ma FORMAT=" + existing + ", ta wersja FastTree obsługuje do " + text::istr(cur) + ". Zaktualizuj fasttree." }
+                error: "Store pod '" + root + "' ma FORMAT=" + existing + ", ta wersja FastTree obsługuje do " + text::istr(maxv) + ". Zaktualizuj fasttree." }
         end
         if version < 1 is
             return OpenResult { ok: false, store: none_store(),
                 error: "Store pod '" + root + "' ma nierozpoznany plik FORMAT ('" + existing + "')." }
         end
+        if want_z && version < 2 is
+            let up: bool = sys::write_text(ff, "2")
+            if !up is
+                return OpenResult { ok: false, store: none_store(), error: "nie można podnieść FORMAT do 2 w " + ff }
+            end
+            return OpenResult { ok: true, error: "", store: Store { root: root, format_version: 2 } }
+        end
         return OpenResult { ok: true, error: "", store: Store { root: root, format_version: version } }
     end
-    let w: bool = sys::write_text(ff, text::istr(cur))
+    let mut start: int = cur
+    if want_z is start = 2 end
+    let w: bool = sys::write_text(ff, text::istr(start))
     if !w is
         return OpenResult { ok: false, store: none_store(), error: "nie można zapisać " + ff }
     end
-    return OpenResult { ok: true, error: "", store: Store { root: root, format_version: cur } }
+    return OpenResult { ok: true, error: "", store: Store { root: root, format_version: start } }
 end
 
-;; Fizyczna ścieżka obiektu (hash musi być poprawnym 64-znakowym hexem).
+;; Fizyczna ścieżka obiektu NIESKOMPRESOWANEGO (hash musi być poprawnym 64-znakowym hexem).
 pub fn object_path(s: Store, hex: string) -> string is
     let root: string = s.root
     let n: int = hex.len()
     return text::path_join(text::path_join(text::path_join(root, "objects"), hex[0..2]), hex[2..n])
 end
 
+;; Ścieżka wariantu skompresowanego (FORMAT 2).
+pub fn zst_path(s: Store, hex: string) -> string is
+    return object_path(s, hex) + ".zst"
+end
+
 pub fn has(s: Store, hex: string) -> bool is
     if !hashing::is_valid_hash(hex) is return false end
-    return fs::exists(object_path(s, hex))
+    if fs::exists(object_path(s, hex)) is return true end
+    return fs::exists(zst_path(s, hex))
 end
 
 pub struct PutResult is
@@ -70,24 +116,60 @@ pub struct PutResult is
     pub error: string
 end
 
-;; Zapis idempotentny: istniejący obiekt (dedup) nie jest nadpisywany.
-pub fn put(s: Store, data: [int]) -> PutResult is
-    let h: string = hashing::hash_bytes(data)
-    let path: string = object_path(s, h)
-    if !fs::exists(path) is
-        fs::mkdir(text::dirname(path))
-        let tmp: string = path + ".tmp." + text::istr(sys::pid())
-        let n: int = data.len()
-        let b: bytes = data
-        fs::write_bytes(tmp, b)
-        let sz: int = fs::size(tmp)
-        if sz != n is
-            sys::rm_f(tmp)
-            return PutResult { ok: false, hash: "", error: "zapis obiektu nie powiódł się: " + tmp }
-        end
-        fs::rename(tmp, path)
-    end
+fn put_ok(h: string) -> PutResult is
     return PutResult { ok: true, hash: h, error: "" }
+end
+
+;; Zapis zakresu [off, off+size) bufora (BEZ kopiowania podtablicy, gdy obiekt już
+;; jest w store — typowy przypadek przy dedupie). `wid` = numer wątku roboczego
+;; (0 w kodzie sekwencyjnym): wchodzi do nazwy pliku tymczasowego, żeby dwa wątki
+;; zapisujące TEN SAM chunk nie zderzyły się na jednym pliku (sam PID nie wystarcza).
+;; Zapis idempotentny: istniejący obiekt (dedup) nie jest nadpisywany.
+pub fn put_range(s: Store, data: [int], off: int, size: int, wid: int) -> PutResult is
+    let h: string = hashing::hash_range(data, off, size)
+    let path: string = object_path(s, h)
+    let zpath: string = path + ".zst"
+    if fs::exists(path) || fs::exists(zpath) is return put_ok(h) end
+    fs::mkdir(text::dirname(path))
+    let tmp: string = path + ".tmp." + text::istr(sys::pid()) + "." + text::istr(wid)
+    let stop: int = off + size
+    let part: [int] = data[off..stop]
+    let b: bytes = part
+    fs::write_bytes(tmp, b)
+    let sz: int = fs::size(tmp)
+    if sz != size is
+        sys::rm_f(tmp)
+        return PutResult { ok: false, hash: "", error: "zapis obiektu nie powiódł się: " + tmp }
+    end
+    if compress_enabled() is
+        let zt: string = tmp + ".z"
+        let r: sys::Exec = sys::exec("zstd -q -f -" + zstd_level() + " -o " + sys::sq(zt) + " -- " + sys::sq(tmp))
+        if r.code == 0 && fs::exists(zt) is
+            sys::rm_f(tmp)
+            let fz: bool = dur::fsync_object(zt)
+            fs::rename(zt, zpath)
+            return put_ok(h)
+        end
+        ;; zstd zawiódł — obiekt trafia do store'a nieskompresowany (nic nie ginie)
+        sys::rm_f(zt)
+    end
+    let fo: bool = dur::fsync_object(tmp)
+    fs::rename(tmp, path)
+    return put_ok(h)
+end
+
+;; Zapis całego bufora (zachowane API).
+pub fn put(s: Store, data: [int]) -> PutResult is
+    let n: int = data.len()
+    return put_range(s, data, 0, n, 0)
+end
+
+;; Wymusza zapis wszystkich dotychczasowych obiektów na nośnik (`syncfs`) — woła
+;; to snapshot/pull/derive PRZED zapisem manifestu (tryb "batch", patrz dur.h#).
+pub fn flush(s: Store) -> bool is
+    if dur::mode() == "off" is return true end
+    let r: sys::Exec = sys::exec("sync -f -- " + sys::sq(s.root) + " 2>/dev/null || sync")
+    return r.code == 0
 end
 
 pub struct GetResult is
@@ -108,16 +190,55 @@ pub fn bytes_to_ints(b: bytes) -> [int] is
     return out
 end
 
-pub fn get(s: Store, hex: string) -> GetResult is
+;; Ścieżka PLIKU z nieskompresowaną treścią obiektu: sam obiekt, a dla .zst —
+;; rozpakowana kopia tymczasowa obok niego (nazwa `*.tmp.*`, więc sprząta ją
+;; `fsck --repair`). "" gdy obiektu brak lub rozpakowanie się nie udało.
+;; Po użyciu wołaj `release_object(path)`.
+pub fn materialize_object(s: Store, hex: string, wid: int) -> string is
+    if !hashing::is_valid_hash(hex) is return "" end
+    let path: string = object_path(s, hex)
+    if fs::exists(path) is return path end
+    let zpath: string = path + ".zst"
+    if !fs::exists(zpath) is return "" end
+    let tmp: string = path + ".tmp." + text::istr(sys::pid()) + "." + text::istr(wid) + ".d"
+    let r: sys::Exec = sys::exec("zstd -dc -q -- " + sys::sq(zpath) + " > " + sys::sq(tmp))
+    if r.code != 0 is
+        sys::rm_f(tmp)
+        return ""
+    end
+    return tmp
+end
+
+;; Usuwa kopię tymczasową z `materialize_object` (sam obiekt zostaje nietknięty).
+pub fn release_object(path: string) is
+    if text::contains(path, ".tmp.") is sys::rm_f(path) end
+end
+
+pub fn get_tagged(s: Store, hex: string, wid: int) -> GetResult is
     if !hashing::is_valid_hash(hex) is
         return GetResult { ok: false, found: false, data: [], error: "niepoprawny hash: '" + hex + "'" }
     end
     let path: string = object_path(s, hex)
-    if !fs::exists(path) is
+    if fs::exists(path) is
+        let b: bytes = fs::read_bytes(path)
+        return GetResult { ok: true, found: true, data: bytes_to_ints(b), error: "" }
+    end
+    let zpath: string = path + ".zst"
+    if !fs::exists(zpath) is
         return GetResult { ok: true, found: false, data: [], error: "" }
     end
-    let b: bytes = fs::read_bytes(path)
-    return GetResult { ok: true, found: true, data: bytes_to_ints(b), error: "" }
+    let plain: string = materialize_object(s, hex, wid)
+    if plain == "" is
+        return GetResult { ok: false, found: true, data: [], error: "rozpakowanie obiektu zstd nie powiodło się: " + zpath }
+    end
+    let zb: bytes = fs::read_bytes(plain)
+    let zdata: [int] = bytes_to_ints(zb)
+    release_object(plain)
+    return GetResult { ok: true, found: true, data: zdata, error: "" }
+end
+
+pub fn get(s: Store, hex: string) -> GetResult is
+    return get_tagged(s, hex, 0)
 end
 
 ;; Hashe, których store jeszcze nie ma lokalnie.
@@ -129,52 +250,111 @@ pub fn missing(s: Store, hashes: [string]) -> [string] is
     return out
 end
 
-;; Wszystkie obiekty w CAS (wejście dla GC). Pomija pliki *.tmp.*.
-pub fn list_all(s: Store) -> [string] is
-    let mut out: [string] = []
+;; ── Skanowanie store'a ───────────────────────────────────────────────────────
+
+pub struct ObjInfo is
+    pub hash:       string
+    pub size:       int    ;; rozmiar FIZYCZNY na dysku
+    pub compressed: bool
+end
+
+fn rs_char() -> string is return __builtin_char_code_to_str(30) end
+fn us_char() -> string is return __builtin_char_code_to_str(31) end
+
+;; Jedno wywołanie `find` zamiast 256x list_dir + stat na każdy obiekt (0.9).
+;; Pomija pliki *.tmp.* (inna długość nazwy). Gdy istnieją oba warianty tego
+;; samego hasha (przerwane przepisywanie), liczy się wariant nieskompresowany.
+pub fn scan_objects(s: Store) -> [ObjInfo] is
+    let mut out: [ObjInfo] = []
     let dir: string = text::path_join(s.root, "objects")
     if !fs::is_dir(dir) is return out end
-    let shards: [string] = fs::list_dir(dir)
-    let ns: int = shards.len()
-    let mut si: int = 0
-    while si < ns is
-        ;; elementy z `for x in [string]` nie mają znanego typu dla `.len()`
-        ;; (H# 0.9 liczy wtedy śmieci) — stąd indeksowanie do typowanej zmiennej.
-        let shard: string = shards[si]
-        let sl: int = shard.len()
-        si += 1
-        if sl != 2 is continue end
-        let sd: string = text::path_join(dir, shard)
-        if !fs::is_dir(sd) is continue end
-        let files: [string] = fs::list_dir(sd)
-        let nf: int = files.len()
-        let mut fi: int = 0
-        while fi < nf is
-            let f: string = files[fi]
-            fi += 1
-            let fl: int = f.len()
-            if fl == 62 && !text::contains(f, ".") is
-                let hx: string = shard + f
-                if hashing::is_valid_hash(hx) is out.push(hx) end
+    let us: string = us_char()
+    let rs: string = rs_char()
+    let fmt: string = "%P" + us + "%s" + rs
+    let raw: string = sys::run_args("find", [dir, "-mindepth", "2", "-maxdepth", "2", "-type", "f", "-printf", fmt])
+    let recs: [string] = text::split(raw, rs)
+    let n: int = recs.len()
+    let mut i: int = 0
+    while i < n is
+        let rec: string = recs[i]
+        i += 1
+        let f: [string] = text::split(rec, us)
+        let fc: int = f.len()
+        if fc != 2 is continue end
+        let rel: string = f[0]
+        let rl: int = rel.len()
+        if rl < 63 is continue end
+        let shard: string = rel[0..2]
+        let slash: string = rel[2..3]
+        if slash != "/" is continue end
+        let name: string = rel[3..rl]
+        let nl: int = name.len()
+        let size: int = text::parse_int(f[1], 0)
+        if nl == 62 is
+            let hx: string = shard + name
+            if hashing::is_valid_hash(hx) is
+                out.push(ObjInfo { hash: hx, size: size, compressed: false })
+            end
+        else if nl == 66 && text::ends_with(name, ".zst") is
+            let hz: string = shard + name[0..62]
+            if hashing::is_valid_hash(hz) is
+                if !fs::exists(text::path_join(text::path_join(dir, shard), name[0..62])) is
+                    out.push(ObjInfo { hash: hz, size: size, compressed: true })
+                end
             end
         end
     end
     return out
 end
 
-;; Usuwa obiekt; false, jeśli go nie było (idempotentne).
+;; Wszystkie obiekty w CAS (wejście dla GC). Pomija pliki *.tmp.*.
+pub fn list_all(s: Store) -> [string] is
+    let objs: [ObjInfo] = scan_objects(s)
+    let mut out: [string] = []
+    let n: int = objs.len()
+    let mut i: int = 0
+    while i < n is
+        out.push(objs[i].hash)
+        i += 1
+    end
+    return out
+end
+
+;; Usuwa obiekt (oba warianty); false, jeśli go nie było (idempotentne).
 pub fn delete_object(s: Store, hex: string) -> bool is
     if !hashing::is_valid_hash(hex) is return false end
     let path: string = object_path(s, hex)
+    let mut removed: bool = false
     if fs::exists(path) is
         fs::remove(path)
-        return true
+        removed = true
     end
-    return false
+    let zpath: string = path + ".zst"
+    if fs::exists(zpath) is
+        fs::remove(zpath)
+        removed = true
+    end
+    return removed
 end
 
-;; Rozmiar obiektu w bajtach (0, gdy brak).
+;; Rozmiar FIZYCZNY obiektu w bajtach (0, gdy brak) — to, co zwalnia `gc`.
 pub fn object_size(s: Store, hex: string) -> int is
-    if !has(s, hex) is return 0 end
-    return fs::size(object_path(s, hex))
+    if !hashing::is_valid_hash(hex) is return 0 end
+    let path: string = object_path(s, hex)
+    if fs::exists(path) is return fs::size(path) end
+    let zpath: string = path + ".zst"
+    if fs::exists(zpath) is return fs::size(zpath) end
+    return 0
+end
+
+;; Rozmiar LOGICZNY (po rozpakowaniu) — do porównania z `size` pliku w manifeście.
+pub fn object_logical_size(s: Store, hex: string) -> int is
+    if !hashing::is_valid_hash(hex) is return 0 end
+    let path: string = object_path(s, hex)
+    if fs::exists(path) is return fs::size(path) end
+    let zpath: string = path + ".zst"
+    if !fs::exists(zpath) is return 0 end
+    let r: sys::Exec = sys::exec("zstd -dc -q -- " + sys::sq(zpath) + " | wc -c")
+    if r.code != 0 is return 0 end
+    return text::parse_int(text::trim(r.out), 0)
 end

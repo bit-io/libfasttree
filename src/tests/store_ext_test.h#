@@ -1,0 +1,119 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+mod check
+mod text
+mod sys
+mod hashing
+mod store
+mod fsck
+
+fn fresh(name: string) -> string is
+    let root: string = text::path_join(sys::tmp_dir(), "fasttree-h-sext-" + name + "-" + text::istr(sys::pid()))
+    sys::rm_rf(root)
+    return root
+end
+
+#[test]
+fn put_range_equals_put_of_slice() is
+    let root: string = fresh("range")
+    let o: store::OpenResult = store::open(root)
+    let data: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let a: store::PutResult = store::put_range(o.store, data, 2, 3, 0)
+    let b: store::PutResult = store::put(o.store, [3, 4, 5])
+    test::assert_true(a.ok)
+    check::eq(a.hash, b.hash)
+    check::eq(text::istr(store::list_all(o.store).len()), "1")
+    sys::rm_rf(root)
+end
+
+#[test]
+fn hash_range_matches_hash_of_copy() is
+    let mut d: [int] = []
+    let mut i: int = 0
+    while i < 5000 is
+        d.push((i * 7 + 3) % 256)
+        i += 1
+    end
+    let part: [int] = d[100..3500]
+    check::eq(hashing::hash_range(d, 100, 3400), hashing::hash_bytes(part))
+end
+
+#[test]
+fn scan_objects_reports_sizes_and_ignores_tmp() is
+    let root: string = fresh("scan")
+    let o: store::OpenResult = store::open(root)
+    let p1: store::PutResult = store::put(o.store, [1, 2, 3])
+    let p2: store::PutResult = store::put(o.store, [9, 9, 9, 9, 9])
+    ;; porzucony plik tymczasowy (np. po crashu) nie jest obiektem
+    let w: bool = fs::write(store::object_path(o.store, p1.hash) + ".tmp.1.0", "zzz")
+    let objs: [store::ObjInfo] = store::scan_objects(o.store)
+    check::eq(text::istr(objs.len()), "2")
+    let mut total: int = 0
+    for x in objs is total += x.size end
+    check::eq(text::istr(total), "8")
+    test::assert_true(store::delete_object(o.store, p2.hash))
+    check::eq(text::istr(store::scan_objects(o.store).len()), "1")
+    sys::rm_rf(root)
+end
+
+#[test]
+fn unique_tmp_names_per_worker() is
+    ;; dwa "wątki" (wid 0 i 1) zapisujące ten sam chunk nie mogą używać tego samego pliku tmp
+    let root: string = fresh("tmp")
+    let o: store::OpenResult = store::open(root)
+    let a: store::PutResult = store::put_range(o.store, [5, 5, 5], 0, 3, 0)
+    let b: store::PutResult = store::put_range(o.store, [5, 5, 5], 0, 3, 1)
+    check::eq(a.hash, b.hash)
+    check::eq(text::istr(fsck::count_tmp(o.store)), "0")
+    sys::rm_rf(root)
+end
+
+#[test]
+fn zstd_objects_roundtrip_and_fsck() is
+    if !sys::have_tool("zstd") is return end
+    let root: string = fresh("zstd")
+    env::set("FASTTREE_COMPRESS", "zstd")
+    let o: store::OpenResult = store::open(root)
+    test::assert_true(o.ok)
+    check::eq(text::trim(fs::read(text::path_join(root, "FORMAT"))), "2")
+    let mut d: [int] = []
+    let mut i: int = 0
+    while i < 4000 is
+        d.push(65)
+        i += 1
+    end
+    let p: store::PutResult = store::put(o.store, d)
+    env::set("FASTTREE_COMPRESS", "")
+    test::assert_true(p.ok)
+    test::assert_true(fs::exists(store::zst_path(o.store, p.hash)))
+    test::assert_false(fs::exists(store::object_path(o.store, p.hash)))
+    test::assert_true(store::has(o.store, p.hash))
+    check::eq(text::istr(store::object_logical_size(o.store, p.hash)), "4000")
+    test::assert_true(store::object_size(o.store, p.hash) < 4000)
+    let g: store::GetResult = store::get(o.store, p.hash)
+    test::assert_true(g.ok)
+    check::eq(text::istr(g.data.len()), "4000")
+    ;; ponowny zapis = dedup (bez drugiego wariantu)
+    let p2: store::PutResult = store::put(o.store, d)
+    check::eq(p2.hash, p.hash)
+    test::assert_false(fs::exists(store::object_path(o.store, p.hash)))
+    let o2: store::OpenResult = store::open(root)
+    test::assert_true(o2.ok)
+    let f: fsck::StoreFsck = fsck::check_store(o2.store, false)
+    check::eq(text::istr(f.corrupt.len()), "0")
+    check::eq(text::istr(f.scanned), "1")
+    sys::rm_rf(root)
+end
+
+#[test]
+fn format2_store_is_refused_by_unknown_future_format() is
+    let root: string = fresh("fmt")
+    fs::mkdir(root)
+    let w: bool = sys::write_text(text::path_join(root, "FORMAT"), "3")
+    test::assert_false(store::open(root).ok)
+    sys::rm_rf(root)
+end
+
+fn main() is
+end

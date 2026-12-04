@@ -79,10 +79,20 @@ pub fn materialize_tree(m: manifest::Manifest, s: store::Store, materialized_dir
         else is
             fs::mkdir(text::dirname(full))
             let mut parts: [string] = []
+            let mut tmps: [string] = []
             for h2 in e2.chunks is
-                parts.push(store::object_path(s, h2))
+                ;; 0.9: obiekt .zst jest rozpakowywany do pliku tymczasowego (nieskompresowany — bez kopii)
+                let mp: string = store::materialize_object(s, h2, 0)
+                if mp == "" is
+                    for tp in tmps is store::release_object(tp) end
+                    return cerr("brak obiektu " + h2 + " w store (plik '" + full + "')")
+                end
+                parts.push(mp)
+                if mp != store::object_path(s, h2) is tmps.push(mp) end
             end
-            if !ioengine::concat_files(parts, full) is return cerr("składanie pliku '" + full + "' nie powiodło się") end
+            let cat_ok: bool = ioengine::concat_files(parts, full)
+            for tp2 in tmps is store::release_object(tp2) end
+            if !cat_ok is return cerr("składanie pliku '" + full + "' nie powiodło się") end
             if mode == "executable" is exec_paths.push(full) end
         end
     end

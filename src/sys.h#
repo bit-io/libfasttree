@@ -4,6 +4,7 @@ use "std -> fs" from "fs"
 use "std -> env" from "env"
 use "std -> os" from "os"
 use "std -> time" from "t"
+mod dur
 
 ;; Warstwa systemowa: uruchamianie narzędzi zewnętrznych (tar, cp, curl,
 ;; mkcomposefs, veritysetup, mount ...) z KODEM WYJŚCIA oraz listowanie
@@ -37,6 +38,11 @@ pub fn exec(script: string) -> Exec is
     let codes: string = raw[i + mk..n]
     let code: int = text::parse_int(codes, 127)
     return Exec { code: code, out: raw[0..i] }
+end
+
+;; Uruchamia program BEZ powłoki (argumenty nie wymagają cytowania); zwraca stdout+stderr.
+pub fn run_args(cmd: string, args: [string]) -> string is
+    return proc::run_args(cmd, args)
 end
 
 pub fn ok(script: string) -> bool is
@@ -94,10 +100,12 @@ pub fn read_text(path: string) -> string is
     return fs::read(path)
 end
 
-;; Zapis ATOMOWY (plik tymczasowy + rename) z weryfikacją rozmiaru. Wynik
-;; `fs::write` jest celowo ignorowany: w różnych wersjach stdlib H# zwraca
-;; `bool` albo `void` (stąd dawny błąd "return type mismatch in sys_write_text"),
-;; więc o sukcesie decyduje sprawdzenie na dysku, nie typ zwracany.
+;; Zapis ATOMOWY i TRWAŁY (plik tymczasowy + fsync + rename + fsync katalogu) z
+;; weryfikacją rozmiaru. Wynik `fs::write` jest celowo ignorowany: w różnych
+;; wersjach stdlib H# zwraca `bool` albo `void` (stąd dawny błąd "return type
+;; mismatch in sys_write_text"), więc o sukcesie decyduje sprawdzenie na dysku,
+;; nie typ zwracany. fsync (0.9): bez niego po utracie zasilania `rename` mógł
+;; zostawić pusty plik (np. CURRENT_TAG, manifest) — wyłączalne FASTTREE_FSYNC=off.
 pub fn write_text(path: string, content: string) -> bool is
     let tmp: string = path + ".tmp." + text::istr(os::pid())
     fs::write(tmp, content)
@@ -107,11 +115,13 @@ pub fn write_text(path: string, content: string) -> bool is
         rm_f(tmp)
         return false
     end
+    let synced: bool = dur::fsync_control(tmp)
     fs::rename(tmp, path)
     if fs::exists(tmp) is
         rm_f(tmp)
         return false
     end
+    let dsynced: bool = dur::fsync_control(text::dirname(path))
     return fs::exists(path)
 end
 
@@ -153,21 +163,28 @@ end
 ;; pcLinkToFile, pcLinkToDir}. Pliki specjalne (fifo, gniazda, urządzenia)
 ;; są pomijane. Kolejność: rodzic przed dziećmi.
 ;;
-;; OGRANICZENIE: ścieżki zawierające znak tabulacji lub nowej linii nie są
-;; wspierane — `list_tree` zwraca wtedy błąd zamiast zgadywać.
+;; 0.9: rekordy są rozdzielane znakami sterującymi RS (0x1e) i US (0x1f), a nie
+;; tabulatorem i nową linią — dzięki temu ścieżki z TAB-em i LF-em działają.
+;; Odrzucane są tylko ścieżki zawierające sam RS/US (praktycznie nie występują).
 pub fn list_tree(root: string) -> TreeResult is
-    let fmt: string = "%y\t%m\t%s\t%D:%i\t%n\t%P\t%l\n"
+    let us: string = __builtin_char_code_to_str(31)
+    let rs: string = __builtin_char_code_to_str(30)
+    let fmt: string = "%y" + us + "%m" + us + "%s" + us + "%D:%i" + us + "%n" + us + "%P" + us + "%l" + rs
     let raw: string = proc::run_args("find", [root, "-mindepth", "1", "-printf", fmt])
-    let lines: [string] = text::lines(raw)
+    let recs: [string] = text::split(raw, rs)
     let mut out: [TreeEntry] = []
-    let n: int = lines.len()
+    let n: int = recs.len()
     let mut i: int = 0
     while i < n is
-        let line: string = lines[i]
-        let f: [string] = text::split(line, "\t")
+        let rec: string = recs[i]
+        i += 1
+        let rl: int = rec.len()
+        ;; ostatni element po RS jest pusty; `find` przy błędzie dopisuje komunikat bez RS
+        if rl == 0 is continue end
+        let f: [string] = text::split(rec, us)
         let fc: int = f.len()
         if fc != 7 is
-            return TreeResult { ok: false, entries: [], error: "list_tree: nieobsługiwana ścieżka lub błąd find w '" + root + "': " + line }
+            return TreeResult { ok: false, entries: [], error: "list_tree: nieobsługiwana ścieżka lub błąd find w '" + root + "': " + rec }
         end
         let kind: string = f[0]
         if kind == "f" || kind == "d" || kind == "l" is
@@ -176,7 +193,6 @@ pub fn list_tree(root: string) -> TreeResult is
                 size: text::parse_int(f[2], 0), inode: f[3],
                 nlink: text::parse_int(f[4], 1), target: f[6] })
         end
-        i += 1
     end
     return TreeResult { ok: true, error: "", entries: out }
 end

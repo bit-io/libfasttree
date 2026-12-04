@@ -1,0 +1,90 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+mod check
+mod text
+mod sys
+mod chunker
+mod store
+mod manifest
+
+fn fresh(name: string) -> string is
+    let root: string = text::path_join(sys::tmp_dir(), "fasttree-h-mext-" + name + "-" + text::istr(sys::pid()))
+    sys::rm_rf(root)
+    return root
+end
+
+fn small_cfg() -> chunker::ChunkerConfig is
+    return chunker::ChunkerConfig { min_size: 64, avg_size: 256, max_size: 1024 }
+end
+
+;; Plik większy niż okno trafia do store'a oknami (dd); wynik musi być IDENTYCZNY
+;; (root Merkle) jak przy czytaniu całości — to gwarancja zgodności formatu.
+#[test]
+fn windowed_build_equals_whole_file_build() is
+    let base: string = fresh("win")
+    let src: string = base + "/src"
+    let r: sys::Exec = sys::exec("mkdir -p " + src + " && seq 1 40000 > " + src + "/big.txt && echo small > " + src + "/s.txt")
+    check::eq(text::istr(r.code), "0")
+    let o1: store::OpenResult = store::open(base + "/store1")
+    let whole: manifest::BuildResult = manifest::build_cfg(src, o1.store, small_cfg())
+    test::assert_true(whole.ok)
+    ;; okno 2 KiB (minimum = 2 * max_size) => plik ~200 KB jest czytany w ~100 oknach
+    env::set("FASTTREE_WINDOW_KB", "2")
+    let o2: store::OpenResult = store::open(base + "/store2")
+    let win: manifest::BuildResult = manifest::build_cfg(src, o2.store, small_cfg())
+    env::set("FASTTREE_WINDOW_KB", "")
+    test::assert_true(win.ok)
+    check::eq(win.manifest.root, whole.manifest.root)
+    check::eq(text::istr(store::list_all(o2.store).len()), text::istr(store::list_all(o1.store).len()))
+    sys::rm_rf(base)
+end
+
+#[test]
+fn parallel_build_equals_sequential_build() is
+    let base: string = fresh("par")
+    let src: string = base + "/src"
+    let r: sys::Exec = sys::exec("mkdir -p " + src + "/d && for i in 1 2 3 4 5 6; do seq $i 3000 > " + src + "/f$i; done && cp " + src + "/f1 " + src + "/d/dup")
+    check::eq(text::istr(r.code), "0")
+    let o1: store::OpenResult = store::open(base + "/store1")
+    let seq: manifest::BuildResult = manifest::build_cfg(src, o1.store, small_cfg())
+    env::set("FASTTREE_JOBS", "4")
+    let o2: store::OpenResult = store::open(base + "/store2")
+    let par: manifest::BuildResult = manifest::build_cfg(src, o2.store, small_cfg())
+    env::set("FASTTREE_JOBS", "")
+    test::assert_true(seq.ok)
+    test::assert_true(par.ok)
+    check::eq(par.manifest.root, seq.manifest.root)
+    sys::rm_rf(base)
+end
+
+#[test]
+fn diff_sees_symlink_retarget_and_cdc_mismatch() is
+    let base: string = fresh("lnk")
+    let r: sys::Exec = sys::exec("mkdir -p " + base + "/a " + base + "/b && ln -s x " + base + "/a/l && ln -s y " + base + "/b/l")
+    check::eq(text::istr(r.code), "0")
+    let o: store::OpenResult = store::open(base + "/store")
+    let ma: manifest::BuildResult = manifest::build_cfg(base + "/a", o.store, small_cfg())
+    let mb: manifest::BuildResult = manifest::build_cfg(base + "/b", o.store, small_cfg())
+    let d: [manifest::DiffEntry] = manifest::diff(ma.manifest, mb.manifest)
+    check::eq(text::istr(d.len()), "1")
+    check::eq(manifest::chunker_mismatch(ma.manifest, mb.manifest), "")
+    let mc: manifest::BuildResult = manifest::build_cfg(base + "/a", o.store, chunker::default_config())
+    test::assert_true(text::contains(manifest::chunker_mismatch(ma.manifest, mc.manifest), "FastCDC"))
+    sys::rm_rf(base)
+end
+
+#[test]
+fn control_characters_in_paths_are_rejected_with_a_clear_message() is
+    let base: string = fresh("tab")
+    let r: sys::Exec = sys::exec("mkdir -p " + base + "/src && : > \"" + base + "/src/a\tb\"")
+    check::eq(text::istr(r.code), "0")
+    let o: store::OpenResult = store::open(base + "/store")
+    let b: manifest::BuildResult = manifest::build_cfg(base + "/src", o.store, small_cfg())
+    test::assert_false(b.ok)
+    test::assert_true(text::contains(b.error, "znakami sterującymi"))
+    sys::rm_rf(base)
+end
+
+fn main() is
+end

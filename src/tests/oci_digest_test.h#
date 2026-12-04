@@ -1,0 +1,60 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+mod check
+mod text
+mod sys
+mod oci
+
+;; sha256("abc") — wektor z FIPS 180-2
+fn abc_sha256() -> string is
+    return "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+end
+
+fn tmp_file(name: string, content: string) -> string is
+    let p: string = text::path_join(sys::tmp_dir(), "fasttree-h-dig-" + name + "-" + text::istr(sys::pid()))
+    sys::rm_f(p)
+    let w: bool = fs::write(p, content)
+    return p
+end
+
+#[test]
+fn digest_helpers() is
+    test::assert_true(oci::is_digest("sha256:ab"))
+    test::assert_true(oci::is_digest("sha512:ab"))
+    test::assert_false(oci::is_digest("v1.0"))
+    check::eq(oci::digest_hex("sha256:ab12"), "ab12")
+    check::eq(oci::digest_hex("brak"), "")
+end
+
+#[test]
+fn verify_digest_accepts_match_and_rejects_mismatch() is
+    let p: string = tmp_file("a", "abc")
+    check::eq(oci::file_digest(p, "sha256"), abc_sha256())
+    check::eq(oci::verify_digest(p, "sha256:" + abc_sha256()), "")
+    let bad: string = oci::verify_digest(p, "sha256:" + text::join(["0", "0"], ""))
+    test::assert_true(text::contains(bad, "NIE ZGADZA"))
+    test::assert_true(text::contains(oci::verify_digest(p, "md5:ff"), "nieobsługiwany"))
+    sys::rm_f(p)
+end
+
+#[test]
+fn verify_digest_detects_truncated_blob() is
+    ;; ucięty plik (przerwane pobieranie) nie może przejść jako blob o pełnym digeście
+    let p: string = tmp_file("t", "ab")
+    test::assert_true(oci::verify_digest(p, "sha256:" + abc_sha256()) != "")
+    sys::rm_f(p)
+end
+
+#[test]
+fn digest_references_split_into_repo_and_reference() is
+    let c: oci::RefResult = oci::parse_image_ref("ghcr.io/org/app@sha256:" + abc_sha256())
+    test::assert_true(c.ok)
+    check::eq(c.ref.repository, "org/app")
+    check::eq(c.ref.reference, "sha256:" + abc_sha256())
+    let d: oci::RefResult = oci::parse_image_ref("localhost:5000/team/app:v2")
+    check::eq(d.ref.repository, "team/app")
+    check::eq(d.ref.reference, "v2")
+end
+
+fn main() is
+end

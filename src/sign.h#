@@ -1,0 +1,94 @@
+mod text
+mod sys
+mod manifest
+use "std -> env" from "env"
+use "std -> fs" from "fs"
+
+;; ── sign — podpisy manifestów i obrazów (0.9) ────────────────────────────────
+;;
+;; H# 1.0 nie ma w stdlib Ed25519 ani innego podpisu, więc moduł deleguje do
+;; narzędzi, które admin i tak ma:
+;;   * manifesty repo — `ssh-keygen -Y sign|verify` (OpenSSH >= 8.0, klucze
+;;     ed25519/rsa/ecdsa; plik podpisu leży obok: manifests/<tag>.json.sig);
+;;   * obrazy OCI przy `pull` — `cosign verify --key <pub>`.
+;;
+;; Co chroni: manifest zawiera `root` Merkle całej zawartości, więc podpis
+;; manifestu = podpis wszystkich plików taga. dm-verity (deploy) chroni obraz po
+;; wdrożeniu; podpis chroni to, CO wdrażasz.
+;;
+;; Konfiguracja (zmienne środowiskowe, czytane TYLKO tutaj i w cli.h#):
+;;   FASTTREE_SIGN_KEY        prywatny klucz SSH (bez hasła lub w ssh-agent) —
+;;                            jeśli ustawiony, snapshot/pull podpisują manifest
+;;   FASTTREE_ALLOWED_SIGNERS plik allowed_signers (format ssh-keygen) — jeśli
+;;                            ustawiony, `deploy` ODMAWIA taga bez ważnego podpisu
+;;   FASTTREE_SIGNER_ID       tożsamość w allowed_signers (domyślnie "fasttree")
+;;   FASTTREE_COSIGN_KEY      klucz publiczny cosign — jeśli ustawiony, `pull`
+;;                            weryfikuje obraz przed pobraniem warstw
+
+pub fn namespace() -> string is return "fasttree" end
+
+pub fn sig_path(root: string, tag: string) -> string is
+    return manifest::manifest_path_in(root, tag) + ".sig"
+end
+
+pub fn signer_id() -> string is
+    let v: string = env::get("FASTTREE_SIGNER_ID")
+    if v == "" is return "fasttree" end
+    return v
+end
+
+;; Podpisuje manifest taga kluczem `key_path`. "" = OK, inaczej błąd.
+pub fn sign_manifest(root: string, tag: string, key_path: string) -> string is
+    if !sys::have_tool("ssh-keygen") is return "brak 'ssh-keygen' w PATH (OpenSSH >= 8.0)" end
+    let mpath: string = manifest::manifest_path_in(root, tag)
+    if !fs::exists(mpath) is return "brak manifestu dla '" + tag + "'" end
+    if !fs::exists(key_path) is return "brak klucza '" + key_path + "'" end
+    let sp: string = mpath + ".sig"
+    sys::rm_f(sp)
+    let r: sys::Exec = sys::exec("ssh-keygen -Y sign -q -f " + sys::sq(key_path) + " -n " + namespace() + " " + sys::sq(mpath) + " < /dev/null")
+    if r.code != 0 || !fs::exists(sp) is
+        return "podpisanie manifestu nie powiodło się: " + text::trim(r.out)
+    end
+    return ""
+end
+
+;; Weryfikuje podpis manifestu względem `allowed_signers`. "" = ważny.
+pub fn verify_manifest(root: string, tag: string, allowed_signers: string, identity: string) -> string is
+    if !sys::have_tool("ssh-keygen") is return "brak 'ssh-keygen' w PATH (OpenSSH >= 8.0)" end
+    let mpath: string = manifest::manifest_path_in(root, tag)
+    if !fs::exists(mpath) is return "brak manifestu dla '" + tag + "'" end
+    let sp: string = mpath + ".sig"
+    if !fs::exists(sp) is return "manifest '" + tag + "' nie jest podpisany (brak " + sp + ")" end
+    if !fs::exists(allowed_signers) is return "brak pliku allowed_signers '" + allowed_signers + "'" end
+    let r: sys::Exec = sys::exec("ssh-keygen -Y verify -f " + sys::sq(allowed_signers) + " -I " + sys::sq(identity) + " -n " + namespace() + " -s " + sys::sq(sp) + " < " + sys::sq(mpath))
+    if r.code != 0 is
+        return "podpis manifestu '" + tag + "' NIEWAŻNY: " + text::trim(r.out)
+    end
+    return ""
+end
+
+;; Podpisuje, jeśli skonfigurowano FASTTREE_SIGN_KEY. "" = OK lub nie dotyczy.
+pub fn sign_if_configured(root: string, tag: string) -> string is
+    let key: string = env::get("FASTTREE_SIGN_KEY")
+    if key == "" is return "" end
+    return sign_manifest(root, tag, key)
+end
+
+;; Wymusza podpis, jeśli skonfigurowano FASTTREE_ALLOWED_SIGNERS. "" = wolno.
+pub fn enforce_if_configured(root: string, tag: string) -> string is
+    let allowed: string = env::get("FASTTREE_ALLOWED_SIGNERS")
+    if allowed == "" is return "" end
+    return verify_manifest(root, tag, allowed, signer_id())
+end
+
+;; Weryfikacja obrazu OCI cosignem przed pobraniem. "" = OK lub nie dotyczy.
+pub fn cosign_verify_if_configured(image_ref: string) -> string is
+    let key: string = env::get("FASTTREE_COSIGN_KEY")
+    if key == "" is return "" end
+    if !sys::have_tool("cosign") is return "FASTTREE_COSIGN_KEY ustawiony, ale w PATH nie ma 'cosign'" end
+    let r: sys::Exec = sys::exec("cosign verify --key " + sys::sq(key) + " " + sys::sq(image_ref) + " > /dev/null")
+    if r.code != 0 is
+        return "weryfikacja cosign obrazu '" + image_ref + "' NIE POWIODŁA SIĘ: " + text::trim(r.out)
+    end
+    return ""
+end

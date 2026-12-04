@@ -1,0 +1,105 @@
+mod text
+mod hashing
+mod sys
+mod store
+use "std -> fs" from "fs"
+
+;; ── sindex — indeks store'a (0.9) ────────────────────────────────────────────
+;;
+;; Plik <store>/INDEX trzyma listę "hash rozmiar z|p" (z = obiekt .zst), żeby
+;; `stats` i `index` nie skanowały całego drzewa objects/ przy każdym wywołaniu.
+;;
+;; To CACHE, nie źródło prawdy: jest ważny tylko wtedy, gdy "odcisk" 256 katalogów
+;; shardów (nazwa + mtime z dokładnością do ns) zgadza się z zapisanym w nagłówku.
+;; Dodanie lub usunięcie obiektu zmienia mtime jego shardu, więc indeks sam się
+;; unieważnia. Jedyna luka — dwie zmiany w tym samym ticku zegara jądra — jest
+;; zamknięta tak: indeks NIE jest zapisywany, jeśli jakikolwiek shard zmienił się
+;; w ciągu ostatnich 3 s.
+;; `gc` NIGDY nie używa indeksu (operacja destrukcyjna zawsze skanuje dysk).
+
+pub fn index_path(s: store::Store) -> string is
+    return text::path_join(s.root, "INDEX")
+end
+
+fn shard_listing(s: store::Store) -> string is
+    let dir: string = text::path_join(s.root, "objects")
+    return sys::run_args("find", [dir, "-mindepth", "1", "-maxdepth", "1", "-printf", "%f %T@\n"])
+end
+
+pub fn fingerprint(s: store::Store) -> string is
+    let raw: string = shard_listing(s)
+    let b: bytes = string_to_bytes(raw)
+    return hashing::hash_bytes(store::bytes_to_ints(b))
+end
+
+;; Czy któryś shard zmieniono w ostatnich 3 sekundach?
+fn too_fresh(s: store::Store) -> bool is
+    let dir: string = text::path_join(s.root, "objects")
+    let out: string = sys::run_args("find", [dir, "-mindepth", "1", "-maxdepth", "1", "-newermt", "3 seconds ago", "-print", "-quit"])
+    return text::trim(out) != ""
+end
+
+pub fn encode(objs: [store::ObjInfo], fp: string) -> string is
+    let mut lines: [string] = ["FTINDEX 1 " + fp]
+    let n: int = objs.len()
+    let mut i: int = 0
+    while i < n is
+        let o: store::ObjInfo = objs[i]
+        i += 1
+        let mut z: string = "p"
+        if o.compressed is z = "z" end
+        lines.push(o.hash + " " + text::istr(o.size) + " " + z)
+    end
+    return text::join(lines, "\n") + "\n"
+end
+
+;; Parsuje treść INDEX; ok=false, gdy nagłówek/odcisk się nie zgadza.
+pub struct ParsedIndex is
+    pub ok:   bool
+    pub objs: [store::ObjInfo]
+end
+
+pub fn decode(txt: string, fp: string) -> ParsedIndex is
+    let mut out: [store::ObjInfo] = []
+    let lines: [string] = text::lines(txt)
+    let n: int = lines.len()
+    if n == 0 is return ParsedIndex { ok: false, objs: out } end
+    if lines[0] != "FTINDEX 1 " + fp is return ParsedIndex { ok: false, objs: out } end
+    let mut i: int = 1
+    while i < n is
+        let f: [string] = text::split(lines[i], " ")
+        i += 1
+        let fc: int = f.len()
+        if fc != 3 is return ParsedIndex { ok: false, objs: [] } end
+        if !hashing::is_valid_hash(f[0]) is return ParsedIndex { ok: false, objs: [] } end
+        out.push(store::ObjInfo { hash: f[0], size: text::parse_int(f[1], 0), compressed: f[2] == "z" })
+    end
+    return ParsedIndex { ok: true, objs: out }
+end
+
+;; Obiekty store'a z indeksu (jeśli ważny) albo ze skanowania. `write`: odśwież
+;; INDEX po skanowaniu (pomijane, gdy store zmieniał się przed chwilą).
+pub fn load_or_scan(s: store::Store, write: bool) -> [store::ObjInfo] is
+    let fp: string = fingerprint(s)
+    let ip: string = index_path(s)
+    if fs::exists(ip) is
+        let p: ParsedIndex = decode(fs::read(ip), fp)
+        if p.ok is return p.objs end
+    end
+    let objs: [store::ObjInfo] = store::scan_objects(s)
+    if write && !too_fresh(s) is
+        let w: bool = sys::write_text(ip, encode(objs, fp))
+    end
+    return objs
+end
+
+;; Wymusza przebudowę indeksu; zwraca liczbę obiektów (-1 = nie zapisano,
+;; bo store zmieniał się w ostatnich 3 s — spróbuj ponownie).
+pub fn rebuild(s: store::Store) -> int is
+    let fp: string = fingerprint(s)
+    let objs: [store::ObjInfo] = store::scan_objects(s)
+    if too_fresh(s) is return -1 end
+    let w: bool = sys::write_text(index_path(s), encode(objs, fp))
+    if !w is return -1 end
+    return objs.len()
+end

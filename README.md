@@ -4,7 +4,7 @@ Następca OSTree: content-addressable, zorientowany blokowo, bez hardlinków.
 **Cała biblioteka i CLI są napisane w H#.** Dla innych języków jest stabilne
 C ABI (`ft_*`).
 
-> **0.8.0:** FastTree jest używany jako **biblioteka** (`use "bit -> libfasttree" from "ft"`) przez lpm, lepm i
+> **0.9.0:** FastTree jest używany jako **biblioteka** (`use "bit -> libfasttree" from "ft"`) przez lpm, lepm i
 > LegendaryOS-Builder — przez fasadę `ft::api::*` (`src/api.h#`). Zob. `docs/USING-AS-LIBRARY.md`.
 
 ## Dlaczego nie OSTree
@@ -34,24 +34,31 @@ src/sys.h#              narzędzia zewnętrzne z kodem wyjścia, listowanie drze
 src/store.h#            lokalny CAS (shardowany, wersjonowany plikiem FORMAT)
 src/manifest.h#         manifest = drzewo Merkle rootfs; build / JSON / diff
 src/layers.h#           warstwy OCI: tar + whiteout + opaque + hardlinki + xattr
-src/gc.h#               mark-and-sweep (CURRENT_TAG + pins.json)
+src/gc.h#               mark-and-sweep (CURRENT_TAG + pins.json), blokada repo + karencja
 src/repo.h#             tagi, pins/unpin, rollback, usuwanie tagów
 src/derive.h#           derive: nowy tag = baza + zmiany (layering)
 src/fsck.h#             weryfikacja integralności: store, manifest, całe repo
 src/stats.h#            statystyki: rozmiary, deduplikacja, sieroty, szacunek GC
 src/ioengine.h#         wsadowe I/O (backend sekwencyjny + `cat`)
+src/dur.h#              (0.9, edycja 2027) fsync pliku/katalogu przez std -> posix
+src/lock.h#             (0.9, edycja 2027) flock repozytorium: zapisy współdzielone, gc wyłączny
+src/par.h#              (0.9, edycja 2027) równoległe mapowanie zadań (std -> conc)
+src/sindex.h#           (0.9) indeks store (INDEX) z odciskiem shardów
+src/sign.h#             (0.9) podpisy manifestów (ssh-keygen -Y) i weryfikacja obrazów (cosign)
 src/oci.h#              klient rejestru OCI (transport: curl)
 src/composefs.h#        obraz composefs + mount + dm-verity
 src/overlay.h#          OverlayFS (ulotny tmpfs / trwały)
 src/cli.h#              komendy CLI
 src/ft.h#               STABILNE C ABI (symbole ft_*) — jedyna powierzchnia FFI
-src/tests/*_test.h#     75 testów jednostkowych H#
+src/tests/*_test.h#     testy jednostkowe H# (75 z 0.8 + 10 nowych plików w 0.9)
 scripts/                build-lib.sh, run-tests.sh
 ```
 
 ## Budowanie
 
-Wymaga kompilatora `h#` 0.9+ z zainstalowaną biblioteką standardową.
+Wymaga kompilatora `h#` **1.0+** z zainstalowaną biblioteką standardową (0.9: moduły
+`dur`, `lock`, `par` są w edycji 2027 i używają `std -> posix` / `std -> conc`; reszta
+projektu zostaje w edycji 2026 — edycje nie przeciekają między plikami).
 
 ```bash
 scripts/build-lib.sh [--release]   # build/libfasttree.so, .a i build/fasttree
@@ -148,6 +155,65 @@ dm-verity z device-mapper, `mount -t overlay` (w testach `deploy` użyto atrap
 narzędzi; ścieżki błędów i wykrywanie możliwości są testowane), `ci.yml` na
 prawdziwym GitHub Actions.
 
+## Zmiany w 0.9.0
+
+**Status weryfikacji:** zmiany napisano bez dostępu do kompilatora H# — kod 0.9.0 nie był
+kompilowany ani uruchamiany. Zweryfikowano osobno (w Pythonie i w powłoce, na prawdziwym
+GNU tar/dd/find): równoważność chunkera okienkowego z monolitycznym, scalanie warstw
+(whiteout, opaque, zamiana plik↔katalog, odmowa przez symlink wychodzący), parsowanie
+rekordów `find` ze ścieżkami z TAB/LF, składnię skryptu `prune`. **Uruchom
+`scripts/run-tests.sh` na własnym kompilatorze przed użyciem produkcyjnym** — szczególnie
+`lock_par_test`, `store_ext_test` (zstd), `sign_sindex_test` (ssh-keygen).
+
+Bezpieczeństwo i poprawność:
+* **Weryfikacja digestów** (`oci.h#`): każdy pobrany blob jest sprawdzany względem
+  `layer.digest` (sha256/sha512), niezgodny plik jest usuwany; manifest pobrany po
+  `repo@sha256:…` musi mieć ten digest. Naprawiono parsowanie referencji `@sha256:`
+  (0.8 wkładało `@sha256` do nazwy repozytorium).
+* **Blokada repozytorium** (`lock.h#`): `snapshot`/`pull`/`derive`/`deploy` biorą `flock`
+  współdzielony, `gc` wyłączny — `gc` nie skasuje chunków trwającego `pull`. Dodatkowo
+  `gc --grace <s>` (domyślnie 600 s w CLI) zostawia świeże sieroty.
+* **Trwałość** (`dur.h#`, `sys.h#`): `fsync` + `rename` + `fsync` katalogu dla manifestów,
+  CURRENT_TAG i plików sterujących; chunki: tryb `FASTTREE_FSYNC=batch` (domyślny —
+  `syncfs` przed zapisem manifestu), `always`, `off`.
+* **Unikalne pliki tmp** (`store::put_range(..., wid)`): nazwa zawiera PID i numer wątku.
+* **Podpisy** (`sign.h#`): `fasttree sign|verify-sig`, `FASTTREE_SIGN_KEY`,
+  `FASTTREE_ALLOWED_SIGNERS` (deploy odmawia niepodpisanych), `FASTTREE_COSIGN_KEY` (pull).
+* **Whiteout wg specyfikacji OCI**: dotyczy tylko niższych warstw (stare scalanie
+  usuwało własny plik warstwy leżący obok `.wh.*`).
+* `list_tree` parsuje rekordy po znakach RS/US, więc ścieżki z TAB/LF nie psują
+  parsowania; `snapshot` odmawia ich jawnym komunikatem (materializacja z założenia
+  odrzuca znaki sterujące). `diff` widzi zmianę celu symlinku.
+
+Wydajność:
+* **Strumieniowanie dużych plików**: pliki > okna (`FASTTREE_WINDOW_KB`, domyślnie 4096)
+  są chunkowane oknami (`chunker::scan` przenosi stan), pamięć nie zależy od rozmiaru
+  pliku; granice chunków identyczne jak dotąd (format bez zmian).
+* **Bez kopii podtablic**: `blake3::hash_range`, `store::put_range` — dedup-hit nie alokuje.
+* **Równoległość** (`par.h#`): `--jobs N` / `FASTTREE_JOBS` dla chunkowania (`build_cfg`),
+  `fsck` i pobierania warstw. **Domyślnie 1** (zachowanie jak w 0.8) — współbieżność
+  runtime'u H# nie była tu sprawdzona, włącz po przejściu testów.
+* **Scalanie warstw** wprost z tara (`layers::merge_layer_tar`): zero forków na plik,
+  jeden zapis zamiast rozpakuj+kopiuj. `FASTTREE_LAYER_MERGE=copy` wraca do starej ścieżki.
+* `store::scan_objects`: jeden `find` zamiast 256×`list_dir` + stat na obiekt; `gc` i
+  `stats` korzystają ze skanu, `stats` dodatkowo z indeksu `INDEX` (`fasttree index`).
+* `manifest::diff` porównuje chunki bez haszowania.
+
+Funkcje:
+* **Wznawianie pobierania** (`.part` + `curl -C -`) i równoległe pobieranie warstw.
+* **Kompresja chunków zstd** (opt-in `--compress zstd` / `FASTTREE_COMPRESS=zstd`):
+  obiekty `.zst`, hash nadal z surowych bajtów (dedup bez zmian); store dostaje FORMAT 2
+  dopiero przy włączeniu kompresji, starsze wersje odmówią otwarcia zamiast nie zobaczyć obiektów.
+* Ostrzeżenie o różnych parametrach FastCDC w `diff` i `gc`.
+
+Świadomie NIE zrobione:
+* **Wbudowany `crypto::blake3` z H# 1.0** nie jest używany: ma sygnaturę `string -> string`,
+  a napis w H# jest zakończony zerem, więc nie nadaje się do danych binarnych.
+  Wystarczy w stdlib wariant na `bytes`, by dodać backend jednym wywołaniem w `hashing::hash_range`.
+* **`root` Merkle nie obejmuje `link_target` symlinków** (`manifest::entry_hash`). Zmiana
+  łamałaby weryfikację istniejących manifestów, więc wymaga podniesienia `format_version`
+  manifestu — zostawione do decyzji.
+
 ## Zmiany w 0.8.0
 
 * **Naprawa kompilacji**: `sys::write_text` nie zależy już od typu zwracanego
@@ -166,12 +232,13 @@ prawdziwym GitHub Actions.
 * **Brak `io_uring`** — H# 0.9 nie ma async I/O ani FFI do liburing.
   `ioengine` zachowuje API (`IoJob`, `read_batch`, `write_batch`), backend jest
   sekwencyjny; składanie plików z chunków idzie przez `cat`.
-* **Pamięć**: runtime H# 0.9 nie ma GC, a tablica `[int]` zajmuje 8 B/bajt.
-  Pliki są chunkowane w pamięci — dla wielogigabajtowych plików CLI zużyje
-  proporcjonalnie dużo RAM. Zwrócone przez C ABI napisy żyją do końca procesu.
-* **Ścieżki z tabulatorem lub nową linią** są odrzucane (`list_tree` zwraca błąd).
+* **Pamięć**: tablica `[int]` zajmuje 8 B/bajt, więc okno 4 MiB to ~32 MiB RAM (0.9:
+  pamięć nie zależy już od rozmiaru pliku). Zwrócone przez C ABI napisy żyją do końca procesu.
+* **Ścieżki z tabulatorem lub nową linią**: parsowanie działa, ale `snapshot` je odrzuca
+  (materializacja odrzuca znaki sterujące).
+* Okienkowe czytanie dużych plików wymaga GNU `dd` (`iflag=skip_bytes,count_bytes`).
 * **HTTP przez `curl`** (wbudowany klient H# nie ma TLS ani nagłówków).
-  Bloby mają limit 1 h na żądanie.
+  Bloby mają limit 1 h na żądanie; przerwane pobieranie jest wznawiane.
 * Hash: `FASTTREE_HASH=sha256` przełącza z BLAKE3 na SHA-256 (fallback).
 
 ## Obejścia błędów kompilatora H# 0.9 (patrz komentarze w kodzie)

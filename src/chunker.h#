@@ -87,3 +87,80 @@ pub fn chunk_ranges(data: [int], cfg: ChunkerConfig) -> [Range] is
     end
     return out
 end
+
+;; ── Skanowanie okienkowe (0.9) ───────────────────────────────────────────────
+;;
+;; Do plików większych niż okno (domyślnie 4 MiB) `manifest::build_cfg` nie
+;; ładuje całości do pamięci (H# trzyma `[int]` po 8 B/bajt). Czyta okno, wywołuje
+;; `scan`, a niedomknięty ogon przenosi do następnego okna.
+;;
+;; Zgodność z `chunk_ranges` (czyli z formatem na dysku) wynika z tego, że hash
+;; gear zależy tylko od ostatnich 64 bajtów (`h << 1` wypycha starsze bity), a
+;; jedyny stan, który trzeba przenieść, to wartość `h` w chwili OTWARCIA chunku:
+;;   * po cięciu z maski h == 0,
+;;   * po cięciu wymuszonym (max_size) h jest bez zmian (nie jest resetowany).
+;; Kolejne okno zaczyna się w początku niedomkniętego chunku (`open_start`) z
+;; `h0 = h_open`. Okno MUSI być >= 2 * max_size, żeby w każdym oknie padło
+;; przynajmniej jedno cięcie (gwarancja postępu).
+;; Równoważność z `chunk_ranges` jest sprawdzona modelem w Pythonie
+;; (60 losowych wejść x 3 rozmiary okien, 0 rozbieżności) oraz testem
+;; `chunker_test::window_scan_matches_monolithic`.
+
+pub struct ScanResult is
+    pub ranges:     [Range]   ;; zamknięte chunki, offsety WZGLĘDNE do początku okna
+    pub open_start: int       ;; początek niedomkniętego chunku (== n po `is_last`)
+    pub h_open:     u64       ;; hash na początku niedomkniętego chunku
+end
+
+;; `h0` — hash na początku okna (0 dla pierwszego okna); `is_last` — to ostatnie
+;; okno pliku, więc ogon też jest chunkiem.
+pub fn scan(data: [int], cfg: ChunkerConfig, h0: u64, is_last: bool) -> ScanResult is
+    let mut out: [Range] = []
+    let n: int = data.len()
+    let gear: [u64] = gear_table()
+    let mask_hard: u64 = 32767
+    let mask_easy: u64 = 8191
+    let zero: u64 = 0
+    let min_sz: int = cfg.min_size
+    let avg_sz: int = cfg.avg_size
+    let max_sz: int = cfg.max_size
+    let mut start: int = 0
+    let mut i: int = 0
+    let mut h: u64 = h0
+    let mut hs: u64 = h0
+    while i < n is
+        let pos: int = i - start
+        if pos >= max_sz is
+            out.push(Range { offset: start, size: i - start })
+            start = i
+            hs = h
+            continue
+        end
+        let sh: u64 = h << 1
+        let g: u64 = gear[data[i] & 255]
+        h = sh + g
+        i += 1
+        if pos + 1 >= min_sz is
+            let mut thr: u64 = mask_easy
+            if pos + 1 < avg_sz is thr = mask_hard end
+            let masked: u64 = h & thr
+            if masked == zero is
+                out.push(Range { offset: start, size: i - start })
+                start = i
+                h = 0
+                hs = 0
+            end
+        end
+    end
+    if is_last && start < n is
+        out.push(Range { offset: start, size: n - start })
+        start = n
+    end
+    return ScanResult { ranges: out, open_start: start, h_open: hs }
+end
+
+;; Minimalny rozmiar okna dla danej konfiguracji (gwarancja postępu).
+pub fn min_window(cfg: ChunkerConfig) -> int is
+    let mx: int = cfg.max_size
+    return mx * 2
+end

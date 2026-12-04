@@ -7,6 +7,8 @@ mod layers
 mod oci
 mod composefs
 mod repo
+mod lock
+mod sign
 mod layout
 mod lmanifest
 mod deployment
@@ -37,7 +39,7 @@ mod pkgstore
 ;;      let err: string = ft::api::snapshot(ft_root, rootfs, tag)
 ;; ═══════════════════════════════════════════════════════════════════════════
 
-pub fn version() -> string is return "0.8.0" end
+pub fn version() -> string is return "0.9.0" end
 
 fn tab() -> string is return __builtin_char_code_to_str(9) end
 
@@ -53,6 +55,16 @@ end
 
 ;; Manifest + chunki CAS z lokalnego katalogu → manifests/<tag>.json. Zastępuje `fasttree snapshot`.
 pub fn snapshot(ft_root: string, dir: string, tag: string) -> string is
+    ensure_repo(ft_root)
+    ;; 0.9: blokada WSPÓŁDZIELONA — `gc` nie skasuje chunków, zanim powstanie manifest.
+    let lk: lock::Lock = lock::acquire(ft_root, false, lock::wait_ms(60000))
+    if !lk.ok is return lk.error end
+    let e: string = snapshot_locked(ft_root, dir, tag)
+    lock::release(lk)
+    return e
+end
+
+fn snapshot_locked(ft_root: string, dir: string, tag: string) -> string is
     if !repo::valid_tag(tag) is return "niepoprawna nazwa taga: '" + tag + "'" end
     if !fs::is_dir(dir) is return "'" + dir + "' nie jest katalogiem" end
     ensure_repo(ft_root)
@@ -62,7 +74,7 @@ pub fn snapshot(ft_root: string, dir: string, tag: string) -> string is
     if !br.ok is return br.error end
     let mpath: string = manifest::manifest_path_in(ft_root, tag)
     if !sys::write_text(mpath, manifest::to_json(br.manifest)) is return "nie można zapisać " + mpath end
-    return ""
+    return sign::sign_if_configured(ft_root, tag)
 end
 
 ;; Liczba wpisów manifestu taga (-1 gdy brak/uszkodzony) — do raportów.
@@ -78,6 +90,16 @@ end
 ;; `alias` = "" → tag z referencji. Zwraca błąd albo "".
 pub fn pull(ft_root: string, image_ref: string, alias: string) -> string is
     ensure_repo(ft_root)
+    let ce: string = sign::cosign_verify_if_configured(image_ref)
+    if ce != "" is return ce end
+    let lk: lock::Lock = lock::acquire(ft_root, false, lock::wait_ms(60000))
+    if !lk.ok is return lk.error end
+    let e: string = pull_locked(ft_root, image_ref, alias)
+    lock::release(lk)
+    return e
+end
+
+fn pull_locked(ft_root: string, image_ref: string, alias: string) -> string is
     let so: store::OpenResult = store::open(text::path_join(ft_root, "store"))
     if !so.ok is return so.error end
     let rr: oci::RefResult = oci::parse_image_ref(image_ref)
@@ -106,13 +128,24 @@ pub fn pull(ft_root: string, image_ref: string, alias: string) -> string is
     let mpath: string = manifest::manifest_path_in(ft_root, tag)
     if !sys::write_text(mpath, manifest::to_json(br.manifest)) is return "nie można zapisać " + mpath end
     sys::rm_rf(work)
-    return ""
+    return sign::sign_if_configured(ft_root, tag)
 end
 
 ;; Obraz composefs (EROFS) + dm-verity + podmiana `current`. `atomic` = symlink pod
 ;; nazwą tymczasową + rename(2). Zastępuje `fasttree deploy <tag> --atomic`.
 pub fn deploy(ft_root: string, tag: string, atomic: bool) -> string is
     ensure_repo(ft_root)
+    ;; 0.9: przy FASTTREE_ALLOWED_SIGNERS deploy odmawia taga bez ważnego podpisu.
+    let se: string = sign::enforce_if_configured(ft_root, tag)
+    if se != "" is return se end
+    let lk: lock::Lock = lock::acquire(ft_root, false, lock::wait_ms(60000))
+    if !lk.ok is return lk.error end
+    let e: string = deploy_locked(ft_root, tag, atomic)
+    lock::release(lk)
+    return e
+end
+
+fn deploy_locked(ft_root: string, tag: string, atomic: bool) -> string is
     let so: store::OpenResult = store::open(text::path_join(ft_root, "store"))
     if !so.ok is return so.error end
     let mpath: string = manifest::manifest_path_in(ft_root, tag)

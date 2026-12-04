@@ -1,6 +1,7 @@
 mod text
 mod sys
 use "std -> fs" from "fs"
+use "std -> env" from "env"
 use "std -> collections" from "col"
 
 ;; Rozpakowywanie i scalanie warstw OCI (semantyka whiteoutów wg OCI image
@@ -141,11 +142,187 @@ pub fn merge_layer_into(layer_dir: string, dest: string) -> LayerResult is
     return lok()
 end
 
+;; ── Scalanie warstwy bezpośrednio z tara (0.9) ───────────────────────────────
+;;
+;; `merge_layer_into` (wyżej) kopiuje plik po pliku i dla KAŻDEGO pliku odpala
+;; kilka procesów (`is_symlink`, `exists_any`, `rm_f`, `cp`, `ln`). Dla obrazu
+;; z kilkudziesięcioma tysiącami plików to setki tysięcy forków i dwukrotny zapis
+;; całej zawartości (rozpakowanie + kopia).
+;;
+;; `merge_layer_tar` robi to tak, jak runtime'y kontenerów:
+;;   1. `tar -t` -> lista członków; z niej wynikają whiteouty i opaque-whiteouty;
+;;   2. whiteouty usuwają ścieżki z DOLNYCH warstw (przed rozpakowaniem — zgodnie
+;;      ze specyfikacją OCI whiteout nie dotyczy plików własnej warstwy; stare
+;;      `merge_layer_into` usuwało je po skopiowaniu, więc warstwa z `.wh.x` i `x`
+;;      traciła własny `x`);
+;;   3. jedno `tar -x` bezpośrednio do `dest` z pominięciem znaczników `.wh.*`
+;;      (hardlinki, symlinki, xattr i prawa obsługuje tar).
+;; Wszystkie operacje usuwania są sprawdzane `readlink -m`: cel musi leżeć pod
+;; `dest` (symlink z niższej warstwy nie może przekierować `rm -rf` na zewnątrz).
+
+fn norm_member(name: string) -> string is
+    let mut s: string = name
+    let mut go: bool = true
+    while go is
+        let n: int = s.len()
+        if n >= 2 && s[0..2] == "./" is
+            s = s[2..n]
+        else is
+            go = false
+        end
+    end
+    let mut go2: bool = true
+    while go2 is
+        let n2: int = s.len()
+        if n2 > 0 && s[n2 - 1..n2] == "/" is
+            s = s[0..n2 - 1]
+        else is
+            go2 = false
+        end
+    end
+    if s == "." is return "" end
+    return s
+end
+
+fn real_path(path: string) -> string is
+    let r: sys::Exec = sys::exec("readlink -m -- " + sys::sq(path))
+    if r.code != 0 is return "" end
+    return text::trim(r.out)
+end
+
+fn under(root_real: string, p_real: string) -> bool is
+    if p_real == "" || root_real == "" is return false end
+    if p_real == root_real is return true end
+    return text::starts_with(p_real, root_real + "/")
+end
+
+;; rm -rf wielu ścieżek w paczkach (ARG_MAX).
+fn rm_many(paths: [string]) -> bool is
+    let n: int = paths.len()
+    let mut i: int = 0
+    while i < n is
+        let mut j: int = i + 100
+        if j > n is j = n end
+        let mut args: string = ""
+        let mut k: int = i
+        while k < j is
+            args = args + " " + sys::sq(paths[k])
+            k += 1
+        end
+        let r: sys::Exec = sys::exec("rm -rf --" + args)
+        if r.code != 0 is return false end
+        i = j
+    end
+    return true
+end
+
+;; Skrypt `sh` usuwający z `dest` to, co blokuje rozpakowanie: tar nie zastąpi
+;; NIEPUSTEGO katalogu plikiem ani pliku/symlinku katalogiem ("Cannot open: File
+;; exists"). Czyta listę członków (jeden na linię; katalogi z końcowym '/') ze
+;; stdin, używa wyłącznie wbudowanych poleceń sh (zero forków na plik) i pomija
+;; ścieżki, których rodzic jest symlinkiem (nie wychodzi poza `dest`).
+;; Nawiasy klamrowe budowane przez lbrace()/rbrace() — literały `{...}` w H# są interpolowane.
+fn prune_script() -> string is
+    let lb: string = text::lbrace()
+    let rb: string = text::rbrace()
+    let nl: string = "\n"
+    let mut s: string = "d=$1" + nl
+    s = s + "safe() " + lb + " s=$1; cur=$d; while :; do case \"$s\" in */*) c=$" + lb + "s%%/*" + rb + "; s=$" + lb + "s#*/" + rb + ";; *) return 0;; esac; cur=\"$cur/$c\"; if [ -L \"$cur\" ]; then return 1; fi; done; " + rb + nl
+    s = s + "while IFS= read -r p; do" + nl
+    s = s + "p=$" + lb + "p#./" + rb + nl
+    s = s + "case \"$p\" in ''|.|./) continue;; esac" + nl
+    s = s + "case \"$p\" in */) q=$" + lb + "p%/" + rb + "; safe \"$q\" || continue; if [ -e \"$d/$q\" ] || [ -L \"$d/$q\" ]; then if [ -L \"$d/$q\" ] || [ ! -d \"$d/$q\" ]; then rm -f -- \"$d/$q\"; fi; fi;; "
+    s = s + "*) safe \"$p\" || continue; if [ -d \"$d/$p\" ] && [ ! -L \"$d/$p\" ]; then rm -rf -- \"$d/$p\"; fi;; esac" + nl
+    s = s + "done" + nl
+    return s
+end
+
+pub fn merge_layer_tar(layer_tar: string, dest: string) -> LayerResult is
+    fs::mkdir(dest)
+    let dest_real: string = real_path(dest)
+    if dest_real == "" is return lerr("nie można ustalić ścieżki '" + dest + "'") end
+    let lr: sys::Exec = sys::exec("tar --quoting-style=literal -tf " + sys::sq(layer_tar))
+    if lr.code != 0 is
+        return lerr("listowanie warstwy '" + layer_tar + "' nie powiodło się: " + lr.out)
+    end
+    let names: [string] = text::lines(lr.out)
+    let nn: int = names.len()
+    ;; Krok 1: z listy członków wyznacz opaque-whiteouty i whiteouty plików.
+    let mut opaque_dirs: [string] = []
+    let mut victims: [string] = []
+    let mut i: int = 0
+    while i < nn is
+        let rel: string = norm_member(names[i])
+        i += 1
+        if rel == "" is continue end
+        let base: string = text::basename(rel)
+        let isopq: bool = is_opaque(base)
+        let iswh: bool = is_whiteout(base)
+        if !isopq && !iswh is continue end
+        if !text::safe_rel_path(rel) is
+            return lerr("niebezpieczna ścieżka w warstwie '" + layer_tar + "': '" + rel + "'")
+        end
+        let rd: string = rel_dir_of(rel)
+        let dir: string = dest_dir_of(dest, rd)
+        let dir_real: string = real_path(dir)
+        if !under(dest_real, dir_real) is
+            return lerr("whiteout '" + rel + "' wskazuje poza katalog docelowy (symlink w niższej warstwie?)")
+        end
+        if isopq is
+            opaque_dirs.push(dir)
+        else is
+            victims.push(text::path_join(dir, whiteout_target(base)))
+        end
+    end
+    ;; Krok 2: opaque — wyczyść ZAWARTOŚĆ katalogu odziedziczoną z niższych warstw.
+    let mut o: int = 0
+    let no: int = opaque_dirs.len()
+    while o < no is
+        let d: string = opaque_dirs[o]
+        o += 1
+        if fs::is_dir(d) && !sys::is_symlink(d) is
+            let cr: sys::Exec = sys::exec("find " + sys::sq(d) + " -mindepth 1 -maxdepth 1 -exec rm -rf -- " + text::lbrace() + text::rbrace() + " +")
+            if cr.code != 0 is return lerr("czyszczenie opaque-katalogu '" + d + "' nie powiodło się: " + cr.out) end
+        else is
+            sys::rm_f(d)
+            fs::mkdir(d)
+        end
+    end
+    ;; Krok 3: whiteouty pojedynczych ścieżek (plik, symlink lub cały katalog).
+    if !rm_many(victims) is return lerr("usuwanie ścieżek ukrytych whiteoutem nie powiodło się") end
+    ;; Krok 3b: usuń konflikty typów (katalog <-> plik/symlink) między warstwami.
+    let listf: string = dest + ".members." + text::istr(sys::pid())
+    let scriptf: string = dest + ".prune." + text::istr(sys::pid()) + ".sh"
+    fs::write(listf, lr.out)
+    fs::write(scriptf, prune_script())
+    let pr: sys::Exec = sys::exec("sh " + sys::sq(scriptf) + " " + sys::sq(dest) + " < " + sys::sq(listf))
+    sys::rm_f(listf)
+    sys::rm_f(scriptf)
+    if pr.code != 0 is return lerr("przygotowanie katalogu docelowego przed rozpakowaniem nie powiodło się: " + pr.out) end
+    ;; Krok 4: jedno rozpakowanie; znaczniki whiteout nie trafiają na dysk.
+    ;; --numeric-owner: uid/gid z warstwy są liczbowe (nazwy z /etc/passwd HOSTA nie mają tu sensu).
+    let xr: sys::Exec = sys::exec("tar --xattrs --xattrs-include='*' --numeric-owner --exclude='.wh.*' -xf " + sys::sq(layer_tar) + " -C " + sys::sq(dest))
+    if xr.code != 0 is
+        return lerr("rozpakowanie warstwy '" + layer_tar + "' nie powiodło się: " + xr.out)
+    end
+    return lok()
+end
+
 ;; Rozpakowuje i scala warstwy (dół -> góra) do `dest`.
+;; Domyślnie `merge_layer_tar` (szybka ścieżka); FASTTREE_LAYER_MERGE=copy
+;; wymusza starą ścieżkę rozpakuj-i-kopiuj (do porównań i diagnostyki).
 pub fn materialize_layers(layer_tars: [string], work_dir: string, dest: string) -> LayerResult is
     fs::mkdir(dest)
     let n: int = layer_tars.len()
     let mut i: int = 0
+    if env::get("FASTTREE_LAYER_MERGE") != "copy" is
+        while i < n is
+            let r0: LayerResult = merge_layer_tar(layer_tars[i], dest)
+            if !r0.ok is return r0 end
+            i += 1
+        end
+        return lok()
+    end
     while i < n is
         let tar: string = layer_tars[i]
         let ld: string = text::path_join(work_dir, "layer-" + text::istr(i))

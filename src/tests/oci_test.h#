@@ -18,8 +18,11 @@ fn parse_image_ref_variants() is
     check::eq(b.ref.registry, "localhost:5000")
     check::eq(b.ref.repository, "team/app")
     check::eq(b.ref.reference, "latest")
+    ;; 0.9: referencja po digeście — `@sha256:...` NIE wchodzi do nazwy repozytorium
+    ;; (0.8 zwracało repository="a/b@sha256", reference="abc" — to był błąd).
     let c: oci::RefResult = oci::parse_image_ref("reg.io/a/b@sha256:abc")
-    check::eq(c.ref.repository, "a/b@sha256")
+    check::eq(c.ref.repository, "a/b")
+    check::eq(c.ref.reference, "sha256:abc")
     test::assert_false(oci::parse_image_ref("bez-ukosnika").ok)
 end
 

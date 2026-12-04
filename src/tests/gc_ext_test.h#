@@ -1,0 +1,94 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+mod chunker
+mod check
+mod text
+mod sys
+mod store
+mod manifest
+mod gc
+mod lock
+
+fn setup(name: string) -> string is
+    let root: string = text::path_join(sys::tmp_dir(), "fasttree-h-gcx-" + name + "-" + text::istr(sys::pid()))
+    sys::rm_rf(root)
+    fs::mkdir(text::path_join(root, "manifests"))
+    return root
+end
+
+fn live(root: string, tag: string, content: string, cfg_avg: int) is
+    let o: store::OpenResult = store::open(text::path_join(root, "store"))
+    let src: string = root + "-src-" + tag
+    sys::rm_rf(src)
+    fs::mkdir(src)
+    let w: bool = fs::write(text::path_join(src, "f"), content)
+    let b: manifest::BuildResult = manifest::build_cfg(src, o.store, chunker_cfg(cfg_avg))
+    let w2: bool = fs::write(manifest::manifest_path_in(root, tag), manifest::to_json(b.manifest))
+    sys::rm_rf(src)
+end
+
+fn chunker_cfg(avg: int) -> chunker::ChunkerConfig is
+    return chunker::ChunkerConfig { min_size: avg / 4, avg_size: avg, max_size: avg * 4 }
+end
+
+#[test]
+fn grace_keeps_young_orphans() is
+    let root: string = setup("grace")
+    live(root, "v1", "zywe", 16384)
+    let w: bool = fs::write(text::path_join(root, "CURRENT_TAG"), "v1")
+    let o: store::OpenResult = store::open(text::path_join(root, "store"))
+    let orphan: store::PutResult = store::put(o.store, [9, 9, 9])
+    ;; świeża sierota + karencja 600 s => zostaje
+    let g1: gc::GcResult = gc::run_gc_opts(root, false, 600)
+    test::assert_true(g1.ok)
+    check::eq(text::istr(g1.deleted_objects), "0")
+    check::eq(text::istr(g1.young_objects), "1")
+    test::assert_true(store::has(o.store, orphan.hash))
+    ;; bez karencji => znika
+    let g2: gc::GcResult = gc::run_gc_opts(root, false, 0)
+    check::eq(text::istr(g2.deleted_objects), "1")
+    test::assert_false(store::has(o.store, orphan.hash))
+    sys::rm_rf(root)
+end
+
+#[test]
+fn gc_waits_for_and_respects_writer_lock() is
+    let root: string = setup("lock")
+    live(root, "v1", "zywe", 16384)
+    let w: bool = fs::write(text::path_join(root, "CURRENT_TAG"), "v1")
+    ;; trwa "pull" (blokada współdzielona) => gc nie startuje (czeka 0 ms)
+    let writer: lock::Lock = lock::acquire(root, false, 0)
+    test::assert_true(writer.ok)
+    let g: gc::GcResult = gc_with_wait(root)
+    test::assert_false(g.ok)
+    test::assert_true(text::contains(g.error, "zajęte"))
+    lock::release(writer)
+    let g2: gc::GcResult = gc::run_gc_opts(root, true, 0)
+    test::assert_true(g2.ok)
+    sys::rm_rf(root)
+end
+
+fn gc_with_wait(root: string) -> gc::GcResult is
+    ;; lock::wait_ms czyta FASTTREE_LOCK_WAIT_MS — ustaw 0, by test nie czekał 5 s
+    env::set("FASTTREE_LOCK_WAIT_MS", "0")
+    let r: gc::GcResult = gc::run_gc_opts(root, true, 0)
+    env::set("FASTTREE_LOCK_WAIT_MS", "")
+    return r
+end
+
+#[test]
+fn gc_warns_about_mixed_chunker_parameters() is
+    let root: string = setup("mix")
+    live(root, "a", "dane A", 16384)
+    live(root, "b", "dane B", 4096)
+    let w: bool = fs::write(text::path_join(root, "CURRENT_TAG"), "a")
+    let pins: bool = fs::write(text::path_join(root, "pins.json"), "[{\"tag\":\"b\",\"note\":\"x\"}]")
+    let g: gc::GcResult = gc::run_gc_opts(root, true, 0)
+    test::assert_true(g.ok)
+    test::assert_true(text::contains(g.warning, "FastCDC"))
+    sys::rm_rf(root)
+end
+
+fn main() is
+end

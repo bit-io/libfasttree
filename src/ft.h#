@@ -156,7 +156,10 @@ pub fn store_get_file(root: string, hash: string, dest: string) -> string is
     let env: json::J = env_ok()
     json::set(env, "found", json::jbool(found))
     if found is
-        let r: sys::Exec = sys::exec("cp -- " + sys::sq(store::object_path(o.store, hash)) + " " + sys::sq(dest))
+        let src: string = store::materialize_object(o.store, hash, 0)
+        if src == "" is return fail("odczyt obiektu nie powiódł się (uszkodzony .zst?): " + hash) end
+        let r: sys::Exec = sys::exec("cp -- " + sys::sq(src) + " " + sys::sq(dest))
+        store::release_object(src)
         if r.code != 0 is return fail("kopiowanie obiektu nie powiodło się: " + r.out) end
     end
     return done(env)

@@ -39,7 +39,7 @@ pub fn count_tmp(s: store::Store) -> int is
 end
 
 pub struct SliceFsck is
-    pub bytes:   int
+    pub nbytes:  int
     pub corrupt: [string]
 end
 
@@ -62,22 +62,22 @@ fn check_slice(s: store::Store, all: [string], from: int, to: int, wid: int) -> 
             if actual != h is corrupt.push(h) end
         end
     end
-    return SliceFsck { bytes: nbytes, corrupt: corrupt }
+    return SliceFsck { nbytes: nbytes, corrupt: corrupt }
 end
 
 ;; "<bajty>|<hash>,<hash>..." (do przekazania z wątku roboczego kanałem).
 fn encode_slice(r: SliceFsck) -> string is
-    return text::istr(r.bytes) + "|" + text::join(r.corrupt, ",")
+    return text::istr(r.nbytes) + "|" + text::join(r.corrupt, ",")
 end
 
 fn decode_slice(res: string) -> SliceFsck is
     let bar: int = text::find(res, "|")
-    if bar < 0 is return SliceFsck { bytes: 0, corrupt: ["<brak wyniku wątku roboczego>"] } end
+    if bar < 0 is return SliceFsck { nbytes: 0, corrupt: ["<brak wyniku wątku roboczego>"] } end
     let n: int = res.len()
     let rest: string = res[bar + 1..n]
     let mut c: [string] = []
     if rest != "" is c = text::split(rest, ",") end
-    return SliceFsck { bytes: text::parse_int(res[0..bar], 0), corrupt: c }
+    return SliceFsck { nbytes: text::parse_int(res[0..bar], 0), corrupt: c }
 end
 
 pub fn check_store(s: store::Store, repair: bool) -> StoreFsck is
@@ -90,7 +90,7 @@ pub fn check_store(s: store::Store, repair: bool) -> StoreFsck is
     if workers <= 1 || n < 64 is
         let r: SliceFsck = check_slice(s, all, 0, n, 0)
         corrupt = r.corrupt
-        nbytes = r.bytes
+        nbytes = r.nbytes
     else is
         ;; Równolegle: obiekty dzielone na paczki po ~256; wątki tylko czytają.
         let per: int = 256
@@ -111,7 +111,7 @@ pub fn check_store(s: store::Store, repair: bool) -> StoreFsck is
         while q < nr is
             let sr: SliceFsck = decode_slice(res[q])
             q += 1
-            nbytes += sr.bytes
+            nbytes += sr.nbytes
             for ch in sr.corrupt is corrupt.push(ch) end
         end
     end
